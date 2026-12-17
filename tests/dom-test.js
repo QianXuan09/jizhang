@@ -1,0 +1,433 @@
+"use strict";
+
+const assert = require("assert");
+const Module = require("module");
+
+/* ---------------- minimal DOM ---------------- */
+class FakeEl {
+  constructor(tag) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.children = [];
+    this.parent = null;
+    this.attributes = {};
+    this.dataset = {};
+    this.style = {};
+    this.listeners = {};
+    this.classSet = new Set();
+    this.value = "";
+    this.textContent = "";
+    this.disabled = false;
+    this.rows = 0;
+    this.focused = false;
+  }
+  createEl(tag, opts) {
+    const el = new FakeEl(tag);
+    applyOpts(el, opts);
+    el.parent = this;
+    this.children.push(el);
+    return el;
+  }
+  createDiv(opts) {
+    return this.createEl("div", opts);
+  }
+  createSpan(opts) {
+    return this.createEl("span", opts);
+  }
+  empty() {
+    this.children = [];
+    this.textContent = "";
+    return this;
+  }
+  addClass(...names) {
+    for (const name of names) {
+      for (const part of String(name).split(/\s+/)) if (part) this.classSet.add(part);
+    }
+    return this;
+  }
+  removeClass(...names) {
+    for (const name of names) this.classSet.delete(name);
+    return this;
+  }
+  toggleClass(name, force) {
+    if (force === undefined) {
+      if (this.classSet.has(name)) this.classSet.delete(name);
+      else this.classSet.add(name);
+    } else if (force) this.classSet.add(name);
+    else this.classSet.delete(name);
+    return this;
+  }
+  hasClass(name) {
+    return this.classSet.has(name);
+  }
+  setText(text) {
+    this.textContent = String(text == null ? "" : text);
+    this.children = [];
+    return this;
+  }
+  setAttr(name, value) {
+    if (value === undefined || value === null) return this;
+    this.attributes[name] = String(value);
+    if (name === "value") this.value = String(value);
+    if (name === "type") this.type = String(value);
+    return this;
+  }
+  getAttribute(name) {
+    return this.attributes[name];
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners[type]) this.listeners[type] = [];
+    this.listeners[type].push(fn);
+  }
+  dispatch(type, event) {
+    const ev = event || { type, preventDefault() {}, stopPropagation() {} };
+    if (!ev.preventDefault) ev.preventDefault = () => {};
+    const list = this.listeners[type] || [];
+    for (const fn of list) fn(ev);
+    return ev;
+  }
+  focus() {
+    this.focused = true;
+  }
+  blur() {
+    this.focused = false;
+    this.dispatch("blur", { type: "blur" });
+  }
+  getText() {
+    const parts = [];
+    if (this.textContent) parts.push(this.textContent);
+    for (const child of this.children) parts.push(child.getText());
+    return parts.join(" ");
+  }
+  findByClass(name) {
+    if (this.classSet.has(name)) return this;
+    for (const child of this.children) {
+      const found = child.findByClass(name);
+      if (found) return found;
+    }
+    return null;
+  }
+  findAllByClass(name, out) {
+    const result = out || [];
+    if (this.classSet.has(name)) result.push(this);
+    for (const child of this.children) child.findAllByClass(name, result);
+    return result;
+  }
+}
+
+function applyOpts(el, opts) {
+  if (!opts) return;
+  if (opts.cls) el.addClass(opts.cls);
+  if (opts.text !== undefined) el.setText(opts.text);
+  if (opts.title !== undefined) el.setAttr("title", opts.title);
+  if (opts.type !== undefined) el.setAttr("type", opts.type);
+  if (opts.placeholder !== undefined) el.setAttr("placeholder", opts.placeholder);
+  if (opts.value !== undefined) el.value = String(opts.value);
+  if (opts.attr) for (const [key, value] of Object.entries(opts.attr)) el.setAttr(key, value);
+}
+
+/* ---------------- mock obsidian ---------------- */
+class TFolder {
+  constructor(path) {
+    this.path = path;
+    this.children = [];
+  }
+}
+class TFile {
+  constructor(path) {
+    this.path = path;
+  }
+}
+class Plugin {
+  constructor(app, manifest) {
+    this.app = app;
+    this.manifest = manifest || { id: "ledger-book" };
+  }
+  async loadData() {
+    return this._data || {};
+  }
+  async saveData(data) {
+    this._data = data;
+  }
+}
+class PluginSettingTab {
+  constructor(app, plugin) {
+    this.app = app;
+    this.plugin = plugin;
+  }
+}
+class Setting {}
+class Modal {
+  constructor(app) {
+    this.app = app;
+    this.contentEl = new FakeEl("div");
+  }
+  open() {
+    this.opened = true;
+    this.onOpen();
+  }
+  close() {
+    this.opened = false;
+    this.onClose();
+  }
+}
+class ItemView {
+  constructor(leaf) {
+    this.leaf = leaf;
+    this.app = leaf && leaf.app;
+    this.contentEl = new FakeEl("div");
+  }
+}
+class MarkdownRenderChild {
+  constructor(containerEl) {
+    this.containerEl = containerEl;
+  }
+}
+class Notice {
+  constructor(message) {
+    Notice.messages.push(message);
+  }
+}
+Notice.messages = [];
+
+const mock = {
+  Plugin,
+  PluginSettingTab,
+  Setting,
+  Modal,
+  ItemView,
+  Notice,
+  TFile,
+  TFolder,
+  MarkdownRenderChild,
+  normalizePath(value) {
+    let text = String(value == null ? "" : value).replace(/\\/g, "/");
+    text = text.replace(/\/+/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
+    return text;
+  },
+  setIcon() {},
+};
+
+const originalLoad = Module._load;
+Module._load = function (request) {
+  if (request === "obsidian") return mock;
+  return originalLoad.apply(this, arguments);
+};
+
+global.window = { setTimeout: (fn, ms) => setTimeout(fn, ms) };
+
+const LedgerPlugin = require("../main.js");
+const I = LedgerPlugin.__internals;
+
+let passed = 0;
+async function test(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log("✓", name);
+  } catch (error) {
+    console.error("✗", name);
+    console.error(error);
+    process.exitCode = 1;
+  }
+}
+
+function makeSettings() {
+  return JSON.parse(JSON.stringify(I.DEFAULT_SETTINGS));
+}
+
+function makePlugin(initial) {
+  const plugin = {
+    settings: makeSettings(),
+    blockRefreshers: new Set(),
+    scheduleRefresh() {},
+    updateStatusBar() {},
+    openSettings() {},
+    async exportMonthReport() {
+      return "记账/报表/2026-12.md";
+    },
+    async exportMonthCsv() {
+      return "记账/报表/2026-12.csv";
+    },
+    openDataFile() {},
+  };
+  plugin.store = {
+    transactions: initial || [],
+    error: null,
+    filePath: "记账/transactions.json",
+    async load() {},
+    async add(values) {
+      const tx = I.normalizeTransaction(Object.assign({}, values, { id: "new_" + (plugin.store.transactions.length + 1), createdAt: Date.now() }));
+      plugin.store.transactions.push(tx);
+      return tx;
+    },
+  };
+  return plugin;
+}
+
+(async () => {
+  await test("EntryForm 渲染与提交", async () => {
+    const plugin = makePlugin();
+    const container = new FakeEl("div");
+    const captured = [];
+    const form = new I.EntryForm(plugin, {
+      onSubmit: async (values) => {
+        captured.push(values);
+      },
+    });
+    const formEl = form.render(container);
+    assert.ok(formEl);
+    assert.strictEqual(form.amountEl.getAttribute("inputmode"), "decimal");
+    assert.strictEqual(form.categoryEl.value, "餐饮");
+    assert.strictEqual(form.accountEl.value, "现金");
+    assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(form.dateEl.value));
+
+    form.amountEl.value = "25.50";
+    form.dateEl.value = "2026-12-17";
+    form.noteEl.value = "午饭";
+    await form.handleSubmit();
+    assert.strictEqual(captured.length, 1);
+    assert.deepStrictEqual(captured[0], {
+      type: "expense",
+      amount: 25.5,
+      category: "餐饮",
+      account: "现金",
+      date: "2026-12-17",
+      note: "午饭",
+    });
+
+    form.amountEl.value = "abc";
+    await form.handleSubmit();
+    assert.strictEqual(captured.length, 1);
+    assert.strictEqual(Notice.messages[Notice.messages.length - 1], "请输入大于 0 的金额");
+
+    form.amountEl.value = "10";
+    form.noteEl.value = "饮料";
+    form.typeButtons.income.dispatch("click");
+    assert.strictEqual(form.type, "income");
+    assert.strictEqual(form.categoryEl.value, "工资");
+    assert.ok(form.typeButtons.income.hasClass("is-active"));
+    assert.ok(!form.typeButtons.expense.hasClass("is-active"));
+    await form.handleSubmit();
+    assert.strictEqual(captured.length, 2);
+    assert.strictEqual(captured[1].type, "income");
+    assert.strictEqual(captured[1].category, "工资");
+
+    form.resetEntry();
+    assert.strictEqual(form.amountEl.value, "");
+    assert.strictEqual(form.noteEl.value, "");
+  });
+
+  await test("EntryForm 提交异常时恢复按钮", async () => {
+    const plugin = makePlugin();
+    const container = new FakeEl("div");
+    const form = new I.EntryForm(plugin, {
+      onSubmit: async () => {
+        throw new Error("boom");
+      },
+    });
+    form.render(container);
+    form.amountEl.value = "5";
+    await form.handleSubmit();
+    assert.strictEqual(form.submitEl.disabled, false);
+    assert.ok(Notice.messages[Notice.messages.length - 1].includes("boom"));
+  });
+
+  await test("EntryForm 编辑模式回填与删除按钮", async () => {
+    const plugin = makePlugin();
+    const container = new FakeEl("div");
+    let deleted = false;
+    const tx = { id: "x", type: "income", amount: 1000, category: "工资", account: "银行卡", note: "12月", date: "2026-12-01", createdAt: 1 };
+    const form = new I.EntryForm(plugin, {
+      initial: tx,
+      submitLabel: "保存修改",
+      onSubmit: async () => {},
+      onDelete: () => {
+        deleted = true;
+      },
+    });
+    form.render(container);
+    assert.strictEqual(form.type, "income");
+    assert.strictEqual(form.amountEl.value, "1000");
+    assert.strictEqual(form.categoryEl.value, "工资");
+    assert.strictEqual(form.accountEl.value, "银行卡");
+    assert.strictEqual(form.dateEl.value, "2026-12-01");
+    assert.strictEqual(form.noteEl.value, "12月");
+    const deleteBtn = container.findByClass("ledger-delete");
+    assert.ok(deleteBtn);
+    deleteBtn.dispatch("click");
+    assert.strictEqual(deleted, true);
+  });
+
+  await test("LedgerView 渲染、统计、搜索、添加、切换月份", async () => {
+    const initial = [
+      I.normalizeTransaction({ id: "a", type: "expense", amount: 25, category: "餐饮", account: "微信", note: "午饭", date: "2026-12-17", createdAt: 2 }),
+      I.normalizeTransaction({ id: "b", type: "income", amount: 1000, category: "工资", account: "银行卡", note: "", date: "2026-12-01", createdAt: 1 }),
+    ];
+    const plugin = makePlugin(initial);
+    plugin.settings.monthlyBudget = 500;
+    const view = new I.LedgerView({ app: {}, plugin }, plugin);
+    view.month = "2026-12";
+    await view.onOpen();
+
+    const text = view.contentEl.getText();
+    assert.ok(text.includes("记账本"));
+    assert.ok(text.includes("¥1,000.00"));
+    assert.ok(text.includes("¥25.00"));
+    assert.ok(text.includes("¥975.00"));
+    assert.ok(text.includes("12月17日 周四"));
+    assert.ok(text.includes("午饭"));
+    assert.ok(text.includes("本月预算"));
+    assert.ok(text.includes("剩余 ¥475.00"));
+
+    view.search = "午饭";
+    view.searchEl.value = "午饭";
+    view.renderList();
+    assert.ok(view.listEl.getText().includes("午饭"));
+    assert.ok(!view.listEl.getText().includes("工资"));
+    assert.ok(view.countEl.getText().includes("匹配 1 笔"));
+
+    view.search = "";
+    view.searchEl.value = "";
+    view.renderList();
+
+    view.breakdownTabs.income.dispatch("click");
+    assert.strictEqual(view.breakdownType, "income");
+    assert.ok(view.breakdownEl.getText().includes("工资"));
+
+    await view.handleAdd({ type: "expense", amount: 9.9, category: "交通", account: "现金", note: "地铁", date: "2026-12-18" });
+    assert.strictEqual(plugin.store.transactions.length, 3);
+    assert.ok(view.contentEl.getText().includes("地铁"));
+    assert.ok(view.contentEl.getText().includes("¥34.90"));
+    assert.ok(view.contentEl.getText().includes("-¥9.90"));
+
+    view.setMonth("2026-11");
+    assert.strictEqual(view.monthInput.value, "2026-11");
+    assert.strictEqual(view.entryForm.dateEl.value, "2026-11-01");
+    assert.ok(view.listEl.getText().includes("这个月还没有记账"));
+  });
+
+  await test("LedgerBlockChild 代码块渲染与刷新", async () => {
+    const plugin = makePlugin([
+      I.normalizeTransaction({ id: "a", type: "expense", amount: 25, category: "餐饮", account: "微信", note: "午饭", date: "2026-12-17", createdAt: 2 }),
+    ]);
+    const container = new FakeEl("div");
+    const child = new I.LedgerBlockChild(container, plugin, I.parseLedgerBlock("month: 2026-12\nlimit: 5\n"));
+    child.onload();
+    const text = container.getText();
+    assert.ok(text.includes("2026年12月 记账"));
+    assert.ok(text.includes("共 1 笔"));
+    assert.ok(text.includes("¥25.00"));
+    assert.ok(text.includes("午饭"));
+    assert.strictEqual(plugin.blockRefreshers.size, 1);
+    plugin.store.transactions.push(I.normalizeTransaction({ id: "b", type: "income", amount: 100, category: "工资", account: "现金", date: "2026-12-01", createdAt: 1 }));
+    for (const fn of plugin.blockRefreshers) fn();
+    assert.ok(container.getText().includes("共 2 笔"));
+    child.onunload();
+    assert.strictEqual(plugin.blockRefreshers.size, 0);
+  });
+
+  console.log(`\n${passed} DOM tests passed`);
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

@@ -1,0 +1,10 @@
+{
+  "id": "ledger-book",
+  "name": "记账本",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "轻量记账：支出/收入、分类统计、月度预算、账户、月报与 CSV 导出；数据保存在库内 记账/transactions.json。",
+  "author": "QianXuan09",
+  "authorUrl": "https://github.com/QianXuan09",
+  "isDesktopOnly": false
+}
