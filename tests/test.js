@@ -124,6 +124,94 @@ function test(name, fn) {
   return Promise.resolve();
 }
 
+/* ---------------- synthetic EXIF JPEG ---------------- */
+function writeAsciiBytes(target, offset, text) {
+  for (let i = 0; i < text.length; i += 1) target[offset + i] = text.charCodeAt(i) & 0xff;
+}
+function writeAsciiEntry(view, bytes, offset, tag, count, text) {
+  view.setUint16(offset, tag, true);
+  view.setUint16(offset + 2, 2, true);
+  view.setUint32(offset + 4, count, true);
+  writeAsciiBytes(bytes, offset + 8, text);
+}
+function writeOffsetEntry(view, offset, tag, type, count, valueOffset) {
+  view.setUint16(offset, tag, true);
+  view.setUint16(offset + 2, type, true);
+  view.setUint32(offset + 4, count, true);
+  view.setUint32(offset + 8, valueOffset, true);
+}
+function writeRational(view, offset, numerator, denominator) {
+  view.setUint32(offset, numerator, true);
+  view.setUint32(offset + 4, denominator, true);
+}
+function makeExifJpeg() {
+  const size = 300;
+  const tiffBuffer = new ArrayBuffer(size);
+  const view = new DataView(tiffBuffer);
+  const bytes = new Uint8Array(tiffBuffer);
+  bytes[0] = 0x49;
+  bytes[1] = 0x49;
+  view.setUint16(2, 42, true);
+  view.setUint32(4, 8, true);
+
+  const ifd0 = 8;
+  view.setUint16(ifd0, 3, true);
+  writeOffsetEntry(view, ifd0 + 2, 0x0132, 2, 20, 166);
+  writeOffsetEntry(view, ifd0 + 14, 0x8769, 4, 1, 50);
+  writeOffsetEntry(view, ifd0 + 26, 0x8825, 4, 1, 68);
+  view.setUint32(ifd0 + 2 + 3 * 12, 0, true);
+
+  const exifIfd = 50;
+  view.setUint16(exifIfd, 1, true);
+  writeOffsetEntry(view, exifIfd + 2, 0x9003, 2, 20, 146);
+  view.setUint32(exifIfd + 2 + 12, 0, true);
+
+  const gpsIfd = 68;
+  view.setUint16(gpsIfd, 6, true);
+  writeAsciiEntry(view, bytes, gpsIfd + 2, 0x0001, 2, "N");
+  writeOffsetEntry(view, gpsIfd + 14, 0x0002, 5, 3, 190);
+  writeAsciiEntry(view, bytes, gpsIfd + 26, 0x0003, 2, "E");
+  writeOffsetEntry(view, gpsIfd + 38, 0x0004, 5, 3, 214);
+  writeOffsetEntry(view, gpsIfd + 50, 0x001d, 2, 11, 238);
+  writeOffsetEntry(view, gpsIfd + 62, 0x0009, 5, 3, 249);
+  view.setUint32(gpsIfd + 2 + 6 * 12, 0, true);
+
+  writeAsciiBytes(bytes, 146, "2026:12:17 14:30:00\u0000");
+  writeAsciiBytes(bytes, 166, "2026:12:17 14:30:00\u0000");
+  writeRational(view, 190, 36, 1);
+  writeRational(view, 198, 4, 1);
+  writeRational(view, 206, 30, 1);
+  writeRational(view, 214, 120, 1);
+  writeRational(view, 222, 19, 1);
+  writeRational(view, 230, 12, 1);
+  writeAsciiBytes(bytes, 238, "2026:12:17\u0000");
+  writeRational(view, 249, 14, 1);
+  writeRational(view, 257, 30, 1);
+  writeRational(view, 265, 0, 1);
+
+  const tiffBytes = bytes.slice(0, 280);
+  const payload = new Uint8Array(6 + tiffBytes.length);
+  writeAsciiBytes(payload, 0, "Exif");
+  payload[4] = 0;
+  payload[5] = 0;
+  payload.set(tiffBytes, 6);
+
+  const segmentLength = payload.length + 2;
+  const jpeg = new Uint8Array(2 + 2 + 2 + payload.length + 2);
+  let position = 0;
+  jpeg[position++] = 0xff;
+  jpeg[position++] = 0xd8;
+  jpeg[position++] = 0xff;
+  jpeg[position++] = 0xe1;
+  jpeg[position++] = (segmentLength >> 8) & 0xff;
+  jpeg[position++] = segmentLength & 0xff;
+  jpeg.set(payload, position);
+  position += payload.length;
+  jpeg[position++] = 0xff;
+  jpeg[position++] = 0xd9;
+  return jpeg.buffer.slice(0, position);
+}
+
 /* ---------------- pure functions ---------------- */
 (async () => {
   await test("parseAmount 支持全角/货币符号/千分位", () => {
@@ -167,6 +255,30 @@ function test(name, fn) {
     assert.strictEqual(tx.amount, 100.5);
     assert.strictEqual(tx.note, "12月");
     assert.ok(tx.id.startsWith("tx_"));
+    assert.strictEqual(tx.time, "");
+    assert.strictEqual(tx.location, "");
+    assert.strictEqual(tx.lat, null);
+    assert.deepStrictEqual(tx.images, []);
+
+    const full = I.normalizeTransaction({
+      type: "expense",
+      amount: 30,
+      date: "2026-12-17",
+      time: "9:05",
+      location: " 青岛市市南区 ",
+      lat: "36.075",
+      lon: "120.32",
+      images: ["记账/附件/a.jpg", "记账/附件/a.jpg", "", { path: "记账/附件/b.jpg" }],
+    });
+    assert.ok(full);
+    assert.strictEqual(full.time, "09:05");
+    assert.strictEqual(full.location, "青岛市市南区");
+    assert.strictEqual(full.lat, 36.075);
+    assert.strictEqual(full.lon, 120.32);
+    assert.deepStrictEqual(full.images, ["记账/附件/a.jpg", "记账/附件/b.jpg"]);
+    assert.strictEqual(I.normalizeTime("25:00"), "");
+    assert.strictEqual(I.normalizeTime("08:7"), "");
+    assert.strictEqual(I.normalizeTime("08:07"), "08:07");
     assert.strictEqual(I.normalizeTransaction({ type: "expense", amount: "0" }), null);
     assert.strictEqual(I.normalizeTransaction({ type: "expense", amount: "-5" }), null);
     assert.strictEqual(I.normalizeTransaction(null), null);
@@ -202,6 +314,13 @@ function test(name, fn) {
     assert.strictEqual(groups.length, 1);
     assert.strictEqual(groups[0].income, 100);
     assert.strictEqual(groups[0].expense, 20);
+
+    const withTime = I.sortTransactions([
+      { id: "t1", date: "2026-12-01", time: "09:00", createdAt: 1 },
+      { id: "t2", date: "2026-12-01", time: "18:30", createdAt: 1 },
+      { id: "t3", date: "2026-12-01", time: "", createdAt: 99 },
+    ]);
+    assert.deepStrictEqual(withTime.map((t) => t.id), ["t2", "t1", "t3"]);
   });
 
   await test("parseTransactions / mergeTransactions", () => {
@@ -246,8 +365,34 @@ function test(name, fn) {
     assert.ok(md.includes("| 预算剩余 | ¥475.00 |"));
     const csv = I.buildCsv(list);
     assert.ok(csv.startsWith("\uFEFF"));
-    assert.ok(csv.includes('"2026-12-17","支出","餐饮","微信","午饭|加蛋","25.00"'));
-    assert.ok(csv.includes('"2026-12-01","收入","工资","银行卡","","1000.00"'));
+    assert.ok(csv.split("\r\n")[0].includes('"日期","时间","类型","分类","账户","备注","地点","纬度","经度","金额","图片","创建时间"'));
+    assert.ok(csv.includes('"2026-12-17","","支出","餐饮","微信","午饭|加蛋","","","","25.00",""'));
+    assert.ok(csv.includes('"2026-12-01","","收入","工资","银行卡","","","","","1000.00",""'));
+
+    const richList = [
+      {
+        id: "r",
+        type: "expense",
+        amount: 12,
+        category: "交通",
+        account: "支付宝",
+        note: "地铁",
+        date: "2026-12-05",
+        time: "14:30",
+        location: "青岛市市南区",
+        lat: 36.075,
+        lon: 120.32,
+        images: ["记账/附件/地铁.jpg"],
+        createdAt: 3,
+      },
+    ];
+    const richMd = I.buildReportMarkdown("2026-12", richList, settings);
+    assert.ok(richMd.includes("| 14:30 | 支出 | 🚌 交通 | 地铁 | 支付宝 | 青岛市市南区 | ¥12.00 |"));
+    assert.ok(richMd.includes("## 图片附件"));
+    assert.ok(richMd.includes("- [[记账/附件/地铁.jpg]]"));
+    const richCsv = I.buildCsv(richList);
+    assert.ok(richCsv.includes('"14:30"'));
+    assert.ok(richCsv.includes('"青岛市市南区","36.075","120.32","12.00","记账/附件/地铁.jpg"'));
   });
 
   await test("图标与分类", () => {
@@ -363,6 +508,150 @@ function test(name, fn) {
     const md = I.buildReportMarkdown("2026-12", I.monthTransactions(store.transactions, "2026-12"), plugin.settings);
     assert.ok(md.includes("# 2026年12月 记账月报"));
     assert.ok(md.includes("| 🚌 交通 | ¥12.00 | 100.0% |"));
+  });
+
+  await test("EXIF 读取拍摄时间与 GPS", () => {
+    const exif = I.extractExifFromBuffer(makeExifJpeg());
+    assert.deepStrictEqual(exif, { date: "2026-12-17", time: "14:30", lat: 36.075, lon: 120.32 });
+    assert.strictEqual(I.extractExifFromBuffer(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]).buffer), null);
+  });
+
+  await test("地点格式化、文件名与待买数据", () => {
+    assert.strictEqual(I.formatCoords(36.075, 120.32), "36.075000, 120.320000");
+    assert.strictEqual(
+      I.formatGeocodeName({ countryName: "中国", principalSubdivision: "山东省", city: "青岛市", locality: "市南区" }),
+      "中国 · 山东省 · 青岛市 · 市南区"
+    );
+    assert.strictEqual(I.formatGeocodeName(null), "");
+    assert.strictEqual(I.itemLocation({ location: "", lat: 36.075, lon: 120.32 }), "36.075000, 120.320000");
+    assert.strictEqual(I.sanitizeFileName(" a/b:c?.jpg "), "a_b_c_.jpg");
+    assert.strictEqual(I.imageBaseName({ name: "小票 2026/12.jpg" }), "小票 2026_12");
+    assert.strictEqual(I.imageExtensionFor({ name: "A.JPEG" }), ".jpeg");
+    assert.strictEqual(I.imageExtensionFor({ type: "image/png", name: "photo" }), ".png");
+    assert.strictEqual(I.isImageFile({ type: "image/webp", name: "x" }), true);
+    assert.strictEqual(I.isImageFile({ type: "text/plain", name: "x.txt" }), false);
+
+    const todo = I.normalizeToBuyItem({
+      text: " 牛奶 ",
+      price: "12.5",
+      note: " 两盒 ",
+      date: "2026-12-17",
+      time: "9:05",
+      location: "超市",
+      lat: "36.075",
+      lon: "120.32",
+      images: ["a.jpg"],
+    });
+    assert.ok(todo);
+    assert.strictEqual(todo.text, "牛奶");
+    assert.strictEqual(todo.price, 12.5);
+    assert.strictEqual(todo.note, "两盒");
+    assert.strictEqual(todo.date, "2026-12-17");
+    assert.strictEqual(todo.time, "09:05");
+    assert.strictEqual(todo.location, "超市");
+    assert.strictEqual(todo.done, false);
+    assert.strictEqual(todo.doneAt, null);
+    assert.deepStrictEqual(todo.images, ["a.jpg"]);
+    const done = I.normalizeToBuyItem({ text: "面包", done: true, doneAt: 123, date: "2026-12-18" });
+    assert.strictEqual(done.done, true);
+    assert.strictEqual(done.doneAt, 123);
+    assert.strictEqual(I.normalizeToBuyItem({ text: "   " }), null);
+    assert.strictEqual(I.normalizeToBuyItem({ text: "无价", price: "abc" }).price, 0);
+    const parsed = I.parseToBuy(JSON.stringify({ items: [{ text: "纸巾", done: false, date: "2026-12-17" }] }));
+    assert.strictEqual(parsed.length, 1);
+    assert.strictEqual(parsed[0].text, "纸巾");
+    assert.throws(() => I.parseToBuy("{oops"), /JSON/);
+    const merged = I.mergeToBuy([{ id: "1", text: "a" }, { id: "2", text: "b" }], [{ id: "2", text: "bb" }, { id: "3", text: "c" }]);
+    assert.deepStrictEqual(merged.map((item) => item.id).sort(), ["1", "2", "3"]);
+    assert.strictEqual(merged.find((item) => item.id === "2").text, "b");
+    const sorted = I.sortToBuyItems([{ id: "a", createdAt: 1 }, { id: "b", createdAt: 3 }, { id: "c", createdAt: 2 }]);
+    assert.deepStrictEqual(sorted.map((item) => item.id), ["b", "c", "a"]);
+  });
+
+  await test("图片 EXIF 自动填入表单字段", () => {
+    const form = {
+      plugin: { settings: { autoReadExif: true, autoGeocode: false } },
+      initial: null,
+      dateEl: { value: "2026-12-17" },
+      timeEl: { value: "10:00" },
+      locationEl: { value: "" },
+      lat: null,
+      lon: null,
+    };
+    I.initAutoFillState(form);
+    I.applyExifToForm(form, { date: "2026-12-15", time: "12:30", lat: 36.075, lon: 120.32 });
+    assert.strictEqual(form.dateEl.value, "2026-12-15");
+    assert.strictEqual(form.timeEl.value, "12:30");
+    assert.strictEqual(form.locationEl.value, "36.075000, 120.320000");
+    assert.strictEqual(form.lat, 36.075);
+    assert.strictEqual(form.lon, 120.32);
+    I.applyExifToForm(form, { date: "2026-12-01", time: "01:00", lat: 1, lon: 2 });
+    assert.strictEqual(form.dateEl.value, "2026-12-15");
+    assert.strictEqual(form.timeEl.value, "12:30");
+    assert.strictEqual(form.locationEl.value, "36.075000, 120.320000");
+    assert.strictEqual(form.lat, 36.075);
+
+    const editForm = {
+      plugin: { settings: { autoReadExif: true, autoGeocode: false } },
+      initial: { id: "x", type: "expense", amount: 1, date: "2026-12-01" },
+      dateEl: { value: "2026-12-01" },
+      timeEl: { value: "" },
+      locationEl: { value: "" },
+      lat: null,
+      lon: null,
+    };
+    I.initAutoFillState(editForm);
+    I.applyExifToForm(editForm, { date: "2026-12-15", time: "12:30", lat: 36.075, lon: 120.32 });
+    assert.strictEqual(editForm.dateEl.value, "2026-12-01");
+    assert.strictEqual(editForm.timeEl.value, "12:30");
+    assert.strictEqual(editForm.locationEl.value, "36.075000, 120.320000");
+  });
+
+  await test("TodoStore 加入/勾选/编辑/删除/持久化", async () => {
+    const vault = makeVault();
+    const plugin = {
+      app: { vault },
+      settings: Object.assign({}, I.DEFAULT_SETTINGS),
+      scheduleRefresh() {},
+    };
+    plugin.store = new I.LedgerStore(plugin);
+    await plugin.store.load();
+    const todoStore = new I.TodoStore(plugin);
+    await todoStore.load();
+    assert.strictEqual(todoStore.error, null);
+    const item = await todoStore.add({ text: "牛奶", price: 12.5, date: "2026-12-17", time: "10:00", location: "超市" });
+    assert.strictEqual(todoStore.items.length, 1);
+    assert.ok(vault.files.has("记账/to-buy.json"));
+    const saved = JSON.parse(vault.files.get("记账/to-buy.json"));
+    assert.strictEqual(saved.items[0].text, "牛奶");
+    await todoStore.setDone(item.id, true);
+    assert.strictEqual(todoStore.items[0].done, true);
+    assert.ok(todoStore.items[0].doneAt > 0);
+    await todoStore.update(item.id, { text: "脱脂牛奶", done: false, doneAt: null });
+    assert.strictEqual(todoStore.items[0].text, "脱脂牛奶");
+    assert.strictEqual(todoStore.items[0].done, false);
+    assert.strictEqual(todoStore.items[0].doneAt, null);
+    const store2 = new I.TodoStore(plugin);
+    await store2.load();
+    assert.strictEqual(store2.items.length, 1);
+    assert.strictEqual(await todoStore.remove(item.id), true);
+    assert.strictEqual(todoStore.items.length, 0);
+  });
+
+  await test("TodoStore 损坏文件时不覆盖并阻止写入", async () => {
+    const vault = makeVault();
+    vault.files.set("记账/to-buy.json", "{bad json");
+    const plugin = {
+      app: { vault },
+      settings: Object.assign({}, I.DEFAULT_SETTINGS),
+      scheduleRefresh() {},
+    };
+    plugin.store = new I.LedgerStore(plugin);
+    const todoStore = new I.TodoStore(plugin);
+    await todoStore.load();
+    assert.ok(todoStore.error);
+    await assert.rejects(() => todoStore.add({ text: "x" }), /读取失败/);
+    assert.strictEqual(vault.files.get("记账/to-buy.json"), "{bad json");
   });
 
   console.log(`\n${passed} tests passed`);

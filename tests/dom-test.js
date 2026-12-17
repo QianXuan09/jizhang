@@ -246,13 +246,35 @@ function makeSettings() {
   return JSON.parse(JSON.stringify(I.DEFAULT_SETTINGS));
 }
 
-function makePlugin(initial) {
+function makePlugin(initial, initialTodo) {
   const plugin = {
+    app: {
+      vault: {
+        adapter: {
+          getResourcePath(path) {
+            return "app://local/" + path;
+          },
+        },
+      },
+    },
     settings: makeSettings(),
     blockRefreshers: new Set(),
     scheduleRefresh() {},
     updateStatusBar() {},
     openSettings() {},
+    _nextExif: null,
+    getImageUrl(path) {
+      return "app://local/" + path;
+    },
+    async importImageFile(file) {
+      return {
+        path: "记账/附件/" + (file && file.name ? file.name : "image.jpg"),
+        exif: plugin._nextExif,
+      };
+    },
+    async reverseGeocode() {
+      return "";
+    },
     async exportMonthReport() {
       return "记账/报表/2026-12.md";
     },
@@ -261,6 +283,7 @@ function makePlugin(initial) {
     },
     openDataFile() {},
   };
+  plugin.settings.autoGeocode = false;
   plugin.store = {
     transactions: initial || [],
     error: null,
@@ -270,6 +293,37 @@ function makePlugin(initial) {
       const tx = I.normalizeTransaction(Object.assign({}, values, { id: "new_" + (plugin.store.transactions.length + 1), createdAt: Date.now() }));
       plugin.store.transactions.push(tx);
       return tx;
+    },
+  };
+  plugin.todoStore = {
+    items: initialTodo || [],
+    error: null,
+    filePath: "记账/to-buy.json",
+    async load() {},
+    async add(values) {
+      const item = I.normalizeToBuyItem(
+        Object.assign({}, values, {
+          id: "todo_" + (plugin.todoStore.items.length + 1),
+          createdAt: Date.now(),
+          done: false,
+          doneAt: null,
+        })
+      );
+      plugin.todoStore.items.push(item);
+      return item;
+    },
+    async update(id, patch) {
+      const index = plugin.todoStore.items.findIndex((item) => item.id === id);
+      const merged = I.normalizeToBuyItem(Object.assign({}, plugin.todoStore.items[index], patch, { id }));
+      plugin.todoStore.items[index] = merged;
+      return merged;
+    },
+    async setDone(id, done) {
+      return plugin.todoStore.update(id, { done: Boolean(done), doneAt: done ? Date.now() : null });
+    },
+    async remove(id) {
+      plugin.todoStore.items = plugin.todoStore.items.filter((item) => item.id !== id);
+      return true;
     },
   };
   return plugin;
@@ -294,6 +348,8 @@ function makePlugin(initial) {
 
     form.amountEl.value = "25.50";
     form.dateEl.value = "2026-12-17";
+    form.timeEl.value = "14:30";
+    form.locationEl.value = "青岛市市南区";
     form.noteEl.value = "午饭";
     await form.handleSubmit();
     assert.strictEqual(captured.length, 1);
@@ -303,6 +359,11 @@ function makePlugin(initial) {
       category: "餐饮",
       account: "现金",
       date: "2026-12-17",
+      time: "14:30",
+      location: "青岛市市南区",
+      lat: null,
+      lon: null,
+      images: [],
       note: "午饭",
     });
 
@@ -326,6 +387,34 @@ function makePlugin(initial) {
     form.resetEntry();
     assert.strictEqual(form.amountEl.value, "");
     assert.strictEqual(form.noteEl.value, "");
+    assert.strictEqual(form.locationEl.value, "");
+    assert.deepStrictEqual(form.attachments.getImages(), []);
+  });
+
+  await test("EntryForm 导入图片并自动填入 EXIF 时间与地点", async () => {
+    const plugin = makePlugin();
+    plugin._nextExif = { date: "2026-12-15", time: "12:30", lat: 36.075, lon: 120.32 };
+    const container = new FakeEl("div");
+    const form = new I.EntryForm(plugin, { onSubmit: async () => {} });
+    form.render(container);
+    assert.strictEqual(form.dateEl.value, I.todayStr());
+    assert.strictEqual(form.locationEl.value, "");
+    await form.attachments.handleFiles([
+      { name: "小票.jpg", type: "image/jpeg", arrayBuffer: async () => new ArrayBuffer(0) },
+    ]);
+    assert.deepStrictEqual(form.attachments.getImages(), ["记账/附件/小票.jpg"]);
+    assert.strictEqual(form.dateEl.value, "2026-12-15");
+    assert.strictEqual(form.timeEl.value, "12:30");
+    assert.strictEqual(form.locationEl.value, "36.075000, 120.320000");
+    assert.strictEqual(form.lat, 36.075);
+    assert.strictEqual(form.lon, 120.32);
+    form.amountEl.value = "20";
+    const values = form.getValues();
+    assert.deepStrictEqual(values.images, ["记账/附件/小票.jpg"]);
+    assert.strictEqual(values.location, "36.075000, 120.320000");
+    assert.strictEqual(values.time, "12:30");
+    assert.ok(container.findAllByClass("ledger-thumb").length >= 1);
+    assert.ok(Notice.messages.some((message) => String(message).includes("已从图片读取")));
   });
 
   await test("EntryForm 提交异常时恢复按钮", async () => {
@@ -347,7 +436,21 @@ function makePlugin(initial) {
     const plugin = makePlugin();
     const container = new FakeEl("div");
     let deleted = false;
-    const tx = { id: "x", type: "income", amount: 1000, category: "工资", account: "银行卡", note: "12月", date: "2026-12-01", createdAt: 1 };
+    const tx = {
+      id: "x",
+      type: "income",
+      amount: 1000,
+      category: "工资",
+      account: "银行卡",
+      note: "12月",
+      date: "2026-12-01",
+      time: "09:15",
+      location: "青岛市市南区",
+      lat: 36.075,
+      lon: 120.32,
+      images: ["记账/附件/工资条.jpg"],
+      createdAt: 1,
+    };
     const form = new I.EntryForm(plugin, {
       initial: tx,
       submitLabel: "保存修改",
@@ -362,19 +465,89 @@ function makePlugin(initial) {
     assert.strictEqual(form.categoryEl.value, "工资");
     assert.strictEqual(form.accountEl.value, "银行卡");
     assert.strictEqual(form.dateEl.value, "2026-12-01");
+    assert.strictEqual(form.timeEl.value, "09:15");
+    assert.strictEqual(form.locationEl.value, "青岛市市南区");
     assert.strictEqual(form.noteEl.value, "12月");
+    assert.deepStrictEqual(form.attachments.getImages(), ["记账/附件/工资条.jpg"]);
+    assert.strictEqual(form.lat, 36.075);
+    assert.ok(container.findAllByClass("ledger-thumb").length >= 1);
     const deleteBtn = container.findByClass("ledger-delete");
     assert.ok(deleteBtn);
     deleteBtn.dispatch("click");
     assert.strictEqual(deleted, true);
   });
 
+  await test("ToBuyForm 渲染与提交", async () => {
+    const plugin = makePlugin();
+    const container = new FakeEl("div");
+    const captured = [];
+    const form = new I.ToBuyForm(plugin, {
+      onSubmit: async (values) => {
+        captured.push(values);
+      },
+    });
+    form.render(container);
+    assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(form.dateEl.value));
+    assert.ok(/^\d{2}:\d{2}$/.test(form.timeEl.value));
+    await form.handleSubmit();
+    assert.strictEqual(captured.length, 0);
+    assert.strictEqual(Notice.messages[Notice.messages.length - 1], "请填写要买的东西");
+    form.textEl.value = "牛奶";
+    form.priceEl.value = "12.5";
+    form.noteEl.value = "两盒";
+    form.dateEl.value = "2026-12-17";
+    form.timeEl.value = "9:05";
+    form.locationEl.value = "超市";
+    await form.handleSubmit();
+    assert.strictEqual(captured.length, 1);
+    assert.deepStrictEqual(captured[0], {
+      text: "牛奶",
+      price: 12.5,
+      note: "两盒",
+      date: "2026-12-17",
+      time: "09:05",
+      location: "超市",
+      lat: null,
+      lon: null,
+      images: [],
+    });
+    form.resetEntry();
+    assert.strictEqual(form.textEl.value, "");
+    assert.strictEqual(form.priceEl.value, "");
+    assert.strictEqual(form.locationEl.value, "");
+    assert.deepStrictEqual(form.attachments.getImages(), []);
+  });
+
   await test("LedgerView 渲染、统计、搜索、添加、切换月份", async () => {
     const initial = [
-      I.normalizeTransaction({ id: "a", type: "expense", amount: 25, category: "餐饮", account: "微信", note: "午饭", date: "2026-12-17", createdAt: 2 }),
+      I.normalizeTransaction({
+        id: "a",
+        type: "expense",
+        amount: 25,
+        category: "餐饮",
+        account: "微信",
+        note: "午饭",
+        date: "2026-12-17",
+        time: "14:30",
+        location: "青岛市市南区",
+        images: ["记账/附件/a.jpg"],
+        createdAt: 2,
+      }),
       I.normalizeTransaction({ id: "b", type: "income", amount: 1000, category: "工资", account: "银行卡", note: "", date: "2026-12-01", createdAt: 1 }),
     ];
-    const plugin = makePlugin(initial);
+    const todoItems = [
+      I.normalizeToBuyItem({
+        id: "t1",
+        text: "牛奶",
+        price: 12.5,
+        date: "2026-12-17",
+        time: "10:00",
+        location: "超市",
+        done: false,
+        createdAt: 1,
+      }),
+    ];
+    const plugin = makePlugin(initial, todoItems);
     plugin.settings.monthlyBudget = 500;
     const view = new I.LedgerView({ app: {}, plugin }, plugin);
     view.month = "2026-12";
@@ -389,6 +562,9 @@ function makePlugin(initial) {
     assert.ok(text.includes("¥975.00"));
     assert.ok(text.includes("12月17日 周四"));
     assert.ok(text.includes("午饭"));
+    assert.ok(text.includes("14:30"));
+    assert.ok(text.includes("青岛市市南区"));
+    assert.ok(view.listEl.findAllByClass("ledger-thumb").length >= 1);
     assert.ok(text.includes("本月预算"));
     assert.ok(text.includes("剩余 ¥475.00"));
 
@@ -417,6 +593,44 @@ function makePlugin(initial) {
     assert.strictEqual(view.monthInput.value, "2026-11");
     assert.strictEqual(view.entryForm.dateEl.value, "2026-11-01");
     assert.ok(view.listEl.getText().includes("这个月还没有记账"));
+
+    /* 待买清单 */
+    assert.ok(view.modeButtons.todo);
+    assert.ok(view.todoPane.hasClass("is-hidden"));
+    view.setMode("todo");
+    assert.ok(!view.todoPane.hasClass("is-hidden"));
+    assert.ok(view.todoPane.getText().includes("待买清单"));
+    assert.ok(view.todoPane.getText().includes("牛奶"));
+    assert.ok(view.todoPane.getText().includes("超市"));
+    assert.strictEqual(view.modeBadges.todo.getText(), "1");
+
+    const checkbox = view.todoActiveEl.findAllByClass("ledger-todo-check")[0];
+    assert.ok(checkbox);
+    checkbox.checked = true;
+    checkbox.dispatch("change");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.strictEqual(plugin.todoStore.items[0].done, true);
+    assert.ok(view.todoPane.getText().includes("已完成 1 件"));
+    assert.strictEqual(view.modeBadges.todo.getText(), "0");
+
+    await view.handleTodoAdd({
+      text: "面包",
+      price: 0,
+      note: "",
+      date: "2026-12-18",
+      time: "08:00",
+      location: "",
+      lat: null,
+      lon: null,
+      images: [],
+    });
+    assert.strictEqual(plugin.todoStore.items.length, 2);
+    assert.ok(view.todoPane.getText().includes("面包"));
+    assert.strictEqual(view.modeBadges.todo.getText(), "1");
+
+    view.setMode("ledger");
+    assert.ok(!view.ledgerPane.hasClass("is-hidden"));
+    assert.ok(view.todoPane.hasClass("is-hidden"));
   });
 
   await test("LedgerBlockChild 代码块渲染与刷新", async () => {

@@ -29,6 +29,8 @@ const DEFAULT_SETTINGS = {
   currency: "¥",
   monthlyBudget: 0,
   showStatusBar: true,
+  autoReadExif: true,
+  autoGeocode: true,
   expenseCategories: [
     "餐饮",
     "交通",
@@ -207,6 +209,380 @@ function normalizeCurrency(value) {
   return text ? text.slice(0, 4) : "¥";
 }
 
+function nowTimeStr(date) {
+  const value = date instanceof Date && !isNaN(date.getTime()) ? date : new Date();
+  return `${pad2(value.getHours())}:${pad2(value.getMinutes())}`;
+}
+
+function normalizeTime(value) {
+  if (typeof value !== "string") return "";
+  const matched = /^(\d{1,2}):(\d{2})/.exec(value.trim());
+  if (!matched) return "";
+  const hours = Number(matched[1]);
+  const minutes = Number(matched[2]);
+  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return "";
+  return `${pad2(hours)}:${pad2(minutes)}`;
+}
+
+function formatCoords(lat, lon) {
+  const latitude = Number(lat);
+  const longitude = Number(lon);
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return "";
+  return `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`;
+}
+
+function formatGeocodeName(data) {
+  if (!data || typeof data !== "object") return "";
+  const parts = [];
+  const candidates = [
+    data.countryName || data.country,
+    data.principalSubdivision,
+    data.city,
+    data.locality,
+    data.postcode,
+  ];
+  for (const candidate of candidates) {
+    const text = String(candidate == null ? "" : candidate).trim();
+    if (text && !parts.includes(text)) parts.push(text);
+  }
+  return parts.join(" · ");
+}
+
+function itemLocation(item) {
+  if (!item) return "";
+  const location = String(item.location == null ? "" : item.location).trim();
+  if (location) return location;
+  return formatCoords(item.lat, item.lon);
+}
+
+/* ------------------------------------------------------------------ */
+/* EXIF（JPEG / PNG eXIf / HEIC 中的 Exif 块）                          */
+/* ------------------------------------------------------------------ */
+
+const EXIF_TYPE_SIZES = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8 };
+
+function bytesToAscii(bytes, start, length) {
+  let text = "";
+  const end = Math.min(bytes.length, start + Math.max(0, length));
+  for (let i = Math.max(0, start); i < end; i += 1) {
+    const code = bytes[i];
+    if (code === 0) break;
+    text += String.fromCharCode(code);
+  }
+  return text;
+}
+
+function readIfdEntries(view, bytes, ifdOffset, little) {
+  const entries = new Map();
+  if (ifdOffset < 0 || ifdOffset + 2 > bytes.length) return entries;
+  const count = view.getUint16(ifdOffset, little);
+  const max = Math.min(count, 512);
+  for (let i = 0; i < max; i += 1) {
+    const offset = ifdOffset + 2 + i * 12;
+    if (offset + 12 > bytes.length) break;
+    const tag = view.getUint16(offset, little);
+    const type = view.getUint16(offset + 2, little);
+    const num = view.getUint32(offset + 4, little);
+    entries.set(tag, { tag, type, num, valueOffset: offset + 8 });
+  }
+  return entries;
+}
+
+function exifValueOffset(view, entry, little, bytesLength, tiffOffset) {
+  if (!entry) return -1;
+  const size = (EXIF_TYPE_SIZES[entry.type] || 1) * entry.num;
+  if (size <= 4) return entry.valueOffset;
+  if (entry.valueOffset + 4 > bytesLength) return -1;
+  return tiffOffset + view.getUint32(entry.valueOffset, little);
+}
+
+function exifReadAscii(view, bytes, entry, little, tiffOffset) {
+  const offset = exifValueOffset(view, entry, little, bytes.length, tiffOffset);
+  if (offset < 0) return "";
+  return bytesToAscii(bytes, offset, entry.num);
+}
+
+function exifReadUint(view, bytes, entry, little, tiffOffset) {
+  const offset = exifValueOffset(view, entry, little, bytes.length, tiffOffset);
+  if (offset < 0 || offset + 4 > bytes.length) return null;
+  if (entry.type === 3) return view.getUint16(offset, little);
+  if (entry.type === 4) return view.getUint32(offset, little);
+  if (entry.type === 1) return bytes[offset];
+  return null;
+}
+
+function exifReadRationals(view, bytes, entry, little, tiffOffset) {
+  const offset = exifValueOffset(view, entry, little, bytes.length, tiffOffset);
+  if (offset < 0) return [];
+  const count = Math.min(entry.num, 8);
+  const list = [];
+  for (let i = 0; i < count; i += 1) {
+    const pos = offset + i * 8;
+    if (pos + 8 > bytes.length) break;
+    const numerator = entry.type === 10 ? view.getInt32(pos, little) : view.getUint32(pos, little);
+    const denominator = entry.type === 10 ? view.getInt32(pos + 4, little) : view.getUint32(pos + 4, little);
+    if (!denominator) continue;
+    list.push(numerator / denominator);
+  }
+  return list;
+}
+
+function formatExifDateTime(text) {
+  const matched = /^(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/.exec(String(text == null ? "" : text).trim());
+  if (!matched) return null;
+  const year = Number(matched[1]);
+  const month = Number(matched[2]);
+  const day = Number(matched[3]);
+  const hours = Number(matched[4]);
+  const minutes = Number(matched[5]);
+  if (hours > 23 || minutes > 59) return null;
+  const date = new Date(year, month - 1, day);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+  return { date: `${year}-${pad2(month)}-${pad2(day)}`, time: `${pad2(hours)}:${pad2(minutes)}` };
+}
+
+function parseTiffExif(bytes, tiffOffset) {
+  if (!bytes || tiffOffset < 0 || tiffOffset + 8 > bytes.length) return null;
+  const order = bytesToAscii(bytes, tiffOffset, 2);
+  const little = order === "II";
+  if (!little && order !== "MM") return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint16(tiffOffset + 2, little) !== 42) return null;
+  const ifd0Offset = tiffOffset + view.getUint32(tiffOffset + 4, little);
+  const ifd0 = readIfdEntries(view, bytes, ifd0Offset, little);
+  if (!ifd0.size) return null;
+
+  let exifIfd = null;
+  const exifPointerEntry = ifd0.get(0x8769);
+  if (exifPointerEntry) {
+    const pointer = exifReadUint(view, bytes, exifPointerEntry, little, tiffOffset);
+    if (pointer != null) exifIfd = readIfdEntries(view, bytes, tiffOffset + pointer, little);
+  }
+  let dateTimeEntry = exifIfd ? exifIfd.get(0x9003) || exifIfd.get(0x9004) : null;
+  let dateTimeText = dateTimeEntry ? exifReadAscii(view, bytes, dateTimeEntry, little, tiffOffset) : "";
+  if (!dateTimeText) {
+    const fallback = ifd0.get(0x0132);
+    if (fallback) dateTimeText = exifReadAscii(view, bytes, fallback, little, tiffOffset);
+  }
+  let parsedDateTime = formatExifDateTime(dateTimeText);
+
+  let gpsIfd = null;
+  const gpsPointerEntry = ifd0.get(0x8825);
+  if (gpsPointerEntry) {
+    const pointer = exifReadUint(view, bytes, gpsPointerEntry, little, tiffOffset);
+    if (pointer != null) gpsIfd = readIfdEntries(view, bytes, tiffOffset + pointer, little);
+  }
+  let latitude = null;
+  let longitude = null;
+  let altitude = null;
+  if (gpsIfd) {
+    const latEntry = gpsIfd.get(0x0002);
+    const lonEntry = gpsIfd.get(0x0004);
+    if (latEntry) {
+      const values = exifReadRationals(view, bytes, latEntry, little, tiffOffset);
+      const refEntry = gpsIfd.get(0x0001);
+      const ref = (refEntry ? exifReadAscii(view, bytes, refEntry, little, tiffOffset) : "").toUpperCase();
+      if (values.length >= 3) {
+        let value = values[0] + values[1] / 60 + values[2] / 3600;
+        if (ref.startsWith("S")) value = -value;
+        if (Number.isFinite(value) && Math.abs(value) <= 90) latitude = value;
+      }
+    }
+    if (lonEntry) {
+      const values = exifReadRationals(view, bytes, lonEntry, little, tiffOffset);
+      const refEntry = gpsIfd.get(0x0003);
+      const ref = (refEntry ? exifReadAscii(view, bytes, refEntry, little, tiffOffset) : "").toUpperCase();
+      if (values.length >= 3) {
+        let value = values[0] + values[1] / 60 + values[2] / 3600;
+        if (ref.startsWith("W")) value = -value;
+        if (Number.isFinite(value) && Math.abs(value) <= 180) longitude = value;
+      }
+    }
+    const altitudeEntry = gpsIfd.get(0x0006);
+    if (altitudeEntry) {
+      const values = exifReadRationals(view, bytes, altitudeEntry, little, tiffOffset);
+      if (values.length) {
+        const refEntry = gpsIfd.get(0x0005);
+        const ref = refEntry ? exifReadUint(view, bytes, refEntry, little, tiffOffset) : 0;
+        altitude = ref === 1 ? -values[0] : values[0];
+      }
+    }
+    if (!parsedDateTime) {
+      const dateStampEntry = gpsIfd.get(0x001D);
+      const timeStampEntry = gpsIfd.get(0x0009);
+      if (dateStampEntry && timeStampEntry) {
+        const dateText = exifReadAscii(view, bytes, dateStampEntry, little, tiffOffset);
+        const timeParts = exifReadRationals(view, bytes, timeStampEntry, little, tiffOffset);
+        const dm = /^(\d{4})[:\-](\d{2})[:\-](\d{2})/.exec(dateText);
+        if (dm && timeParts.length >= 3) {
+          const utc = new Date(
+            Date.UTC(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]), Math.floor(timeParts[0]), Math.floor(timeParts[1]), Math.floor(timeParts[2]))
+          );
+          if (!isNaN(utc.getTime())) parsedDateTime = { date: dateToStr(utc), time: nowTimeStr(utc) };
+        }
+      }
+    }
+  }
+
+  const result = {};
+  if (parsedDateTime) {
+    result.date = parsedDateTime.date;
+    result.time = parsedDateTime.time;
+  }
+  if (latitude != null && longitude != null) {
+    result.lat = Math.round(latitude * 1e6) / 1e6;
+    result.lon = Math.round(longitude * 1e6) / 1e6;
+  }
+  if (altitude != null) result.altitude = Math.round(altitude * 10) / 10;
+  return Object.keys(result).length ? result : null;
+}
+
+function parseJpegExif(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let index = 2;
+  while (index + 1 < bytes.length) {
+    if (bytes[index] !== 0xff) {
+      index += 1;
+      continue;
+    }
+    let marker = bytes[index + 1];
+    while (marker === 0xff) {
+      index += 1;
+      marker = bytes[index + 1];
+    }
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      index += 2;
+      continue;
+    }
+    if (marker === 0xd9) break;
+    if (index + 4 > bytes.length) break;
+    const segmentLength = view.getUint16(index + 2, false);
+    if (segmentLength < 2) break;
+    const dataStart = index + 4;
+    if (marker === 0xe1 && dataStart + 6 <= bytes.length) {
+      if (
+        bytesToAscii(bytes, dataStart, 4) === "Exif" &&
+        bytes[dataStart + 4] === 0 &&
+        bytes[dataStart + 5] === 0
+      ) {
+        const parsed = parseTiffExif(bytes, dataStart + 6);
+        if (parsed) return parsed;
+      }
+    }
+    if (marker === 0xda) break;
+    index += 2 + segmentLength;
+  }
+  return null;
+}
+
+function parsePngExif(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 8;
+  while (offset + 8 <= bytes.length) {
+    const length = view.getUint32(offset, false);
+    const type = bytesToAscii(bytes, offset + 4, 4);
+    const dataStart = offset + 8;
+    if (type === "eXIf" && dataStart + length <= bytes.length) {
+      const parsed = parseTiffExif(bytes, dataStart);
+      if (parsed) return parsed;
+    }
+    if (type === "IEND") break;
+    offset = dataStart + length + 4;
+  }
+  return null;
+}
+
+function sanitizeFileName(value) {
+  const text = String(value == null ? "" : value)
+    .replace(/[\\/:*?"<>|#^\[\]\n\r\t]/g, "_")
+    .replace(/\s+/g, " ")
+    .trim();
+  return text.slice(0, 80) || "图片";
+}
+
+function isImageFile(file) {
+  if (!file) return false;
+  if (String(file.type || "").toLowerCase().startsWith("image/")) return true;
+  return /\.(png|jpe?g|webp|gif|bmp|heic|heif|avif|tiff?)$/i.test(String(file.name || ""));
+}
+
+function imageExtensionFor(file) {
+  const name = String(file && file.name ? file.name : "");
+  const matched = /\.([A-Za-z0-9]+)$/.exec(name);
+  if (matched) return `.${matched[1].toLowerCase()}`;
+  const type = String(file && file.type ? file.type : "").toLowerCase();
+  const map = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/bmp": ".bmp",
+    "image/avif": ".avif",
+    "image/svg+xml": ".svg",
+  };
+  return map[type] || ".jpg";
+}
+
+function imageBaseName(file) {
+  const name = String(file && file.name ? file.name : "图片");
+  return sanitizeFileName(name.replace(/\.[^.]+$/, "")) || "图片";
+}
+
+async function readFileBuffer(file) {
+  if (file && typeof file.arrayBuffer === "function") return file.arrayBuffer();
+  if (typeof FileReader !== "undefined") {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error || new Error("读取文件失败"));
+      reader.readAsArrayBuffer(file);
+    });
+  }
+  throw new Error("无法读取图片文件");
+}
+
+function extractExifFromBuffer(input) {
+  let bytes;
+  if (input instanceof Uint8Array) bytes = input;
+  else if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+  else return null;
+  if (bytes.length < 8) return null;
+  try {
+    if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+      const parsed = parseJpegExif(bytes);
+      if (parsed) return parsed;
+    }
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      const parsed = parsePngExif(bytes);
+      if (parsed) return parsed;
+    }
+    if ((bytes[0] === 0x49 && bytes[1] === 0x49) || (bytes[0] === 0x4d && bytes[1] === 0x4d)) {
+      const parsed = parseTiffExif(bytes, 0);
+      if (parsed) return parsed;
+    }
+    /* HEIC / 其他容器：查找 Exif\0\0 头并解析后面的 TIFF 数据 */
+    const limit = Math.min(bytes.length - 6, 4 * 1024 * 1024);
+    for (let i = 0; i < limit; i += 1) {
+      if (
+        bytes[i] === 0x45 &&
+        bytes[i + 1] === 0x78 &&
+        bytes[i + 2] === 0x69 &&
+        bytes[i + 3] === 0x66 &&
+        bytes[i + 4] === 0 &&
+        bytes[i + 5] === 0
+      ) {
+        const parsed = parseTiffExif(bytes, i + 6);
+        if (parsed) return parsed;
+      }
+    }
+  } catch (error) {
+    console.warn("[ledger-book] EXIF 解析失败", error);
+  }
+  return null;
+}
+
 function splitList(value) {
   const text = Array.isArray(value) ? value.join("\n") : value == null ? "" : String(value);
   const seen = new Set();
@@ -254,6 +630,29 @@ function generateId() {
   return `tx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function normalizeImages(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const list = [];
+  for (const entry of value) {
+    let imagePath = "";
+    if (typeof entry === "string") imagePath = entry.trim();
+    else if (entry && typeof entry === "object" && typeof entry.path === "string") imagePath = entry.path.trim();
+    if (!imagePath || seen.has(imagePath)) continue;
+    seen.add(imagePath);
+    list.push(imagePath);
+  }
+  return list;
+}
+
+function normalizeLatLon(latValue, lonValue) {
+  const latitude = Number(latValue);
+  const longitude = Number(lonValue);
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return { lat: null, lon: null };
+  if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) return { lat: null, lon: null };
+  return { lat: Math.round(latitude * 1e6) / 1e6, lon: Math.round(longitude * 1e6) / 1e6 };
+}
+
 function normalizeTransaction(input) {
   if (!input || typeof input !== "object") return null;
   const type = input.type === "income" ? "income" : "expense";
@@ -263,6 +662,7 @@ function normalizeTransaction(input) {
   const account = String(input.account == null ? "" : input.account).trim() || "现金";
   const note = String(input.note == null ? "" : input.note).trim();
   const date = normalizeDate(input.date);
+  const coords = normalizeLatLon(input.lat, input.lon);
   const created = Number(input.createdAt);
   const createdAt = Number.isFinite(created) && created > 0 ? created : Date.now();
   return {
@@ -273,8 +673,69 @@ function normalizeTransaction(input) {
     account,
     note,
     date,
+    time: normalizeTime(input.time),
+    location: String(input.location == null ? "" : input.location).trim(),
+    lat: coords.lat,
+    lon: coords.lon,
+    images: normalizeImages(input.images),
     createdAt,
   };
+}
+
+function normalizeToBuyItem(input) {
+  if (!input || typeof input !== "object") return null;
+  const text = String(input.text == null ? input.name == null ? "" : input.name : input.text).trim();
+  if (!text) return null;
+  const price = parseAmount(input.price);
+  const coords = normalizeLatLon(input.lat, input.lon);
+  const created = Number(input.createdAt);
+  const createdAt = Number.isFinite(created) && created > 0 ? created : Date.now();
+  const done = Boolean(input.done);
+  const doneAtValue = Number(input.doneAt);
+  const doneAt = done ? (Number.isFinite(doneAtValue) && doneAtValue > 0 ? doneAtValue : Date.now()) : null;
+  return {
+    id: String(input.id || generateId()),
+    text,
+    note: String(input.note == null ? "" : input.note).trim(),
+    price: Number.isFinite(price) && price > 0 ? round2(price) : 0,
+    date: normalizeDate(input.date),
+    time: normalizeTime(input.time),
+    location: String(input.location == null ? "" : input.location).trim(),
+    lat: coords.lat,
+    lon: coords.lon,
+    images: normalizeImages(input.images),
+    done,
+    doneAt,
+    createdAt,
+  };
+}
+
+function parseToBuy(raw) {
+  if (raw == null || !String(raw).trim()) return [];
+  const parsed = JSON.parse(String(raw));
+  let list;
+  if (Array.isArray(parsed)) list = parsed;
+  else if (parsed && Array.isArray(parsed.items)) list = parsed.items;
+  else throw new Error("待买文件格式不正确");
+  return list.map(normalizeToBuyItem).filter(Boolean);
+}
+
+function mergeToBuy(primary, secondary) {
+  const map = new Map();
+  for (const item of [...(primary || []), ...(secondary || [])]) {
+    if (!item || !item.id) continue;
+    if (!map.has(item.id)) map.set(item.id, item);
+  }
+  return Array.from(map.values());
+}
+
+function sortToBuyItems(list) {
+  return (list || []).slice().sort((a, b) => {
+    const ca = Number(a.createdAt) || 0;
+    const cb = Number(b.createdAt) || 0;
+    if (ca !== cb) return cb - ca;
+    return String(b.id).localeCompare(String(a.id));
+  });
 }
 
 function parseTransactions(raw) {
@@ -299,6 +760,9 @@ function mergeTransactions(primary, secondary) {
 function sortTransactions(list) {
   return (list || []).slice().sort((a, b) => {
     if (a.date !== b.date) return a.date < b.date ? 1 : -1;
+    const ta = a.time || "";
+    const tb = b.time || "";
+    if (ta !== tb) return ta < tb ? 1 : -1;
     const ca = Number(a.createdAt) || 0;
     const cb = Number(b.createdAt) || 0;
     if (ca !== cb) return cb - ca;
@@ -463,29 +927,46 @@ function buildReportMarkdown(month, list, settings) {
     for (const day of groupByDate(txList)) {
       lines.push(`### ${dayLabel(day.date)} ${weekdayLabel(day.date)}`);
       lines.push("");
-      lines.push("| 类型 | 分类 | 备注 | 账户 | 金额 |");
-      lines.push("| :--- | :--- | :--- | :--- | ---: |");
+      lines.push("| 时间 | 类型 | 分类 | 备注 | 账户 | 地点 | 金额 |");
+      lines.push("| :--- | :--- | :--- | :--- | :--- | :--- | ---: |");
       for (const tx of day.items) {
         lines.push(
-          `| ${tx.type === "income" ? "收入" : "支出"} | ${escapeMdCell(`${iconForCategory(tx.category)} ${tx.category}`)} | ${escapeMdCell(tx.note || "")} | ${escapeMdCell(tx.account)} | ${formatMoney(tx.amount, currency)} |`
+          `| ${tx.time || ""} | ${tx.type === "income" ? "收入" : "支出"} | ${escapeMdCell(`${iconForCategory(tx.category)} ${tx.category}`)} | ${escapeMdCell(tx.note || "")} | ${escapeMdCell(tx.account)} | ${escapeMdCell(itemLocation(tx))} | ${formatMoney(tx.amount, currency)} |`
         );
       }
       lines.push("");
     }
   }
+  const withImages = txList.filter((tx) => Array.isArray(tx.images) && tx.images.length);
+  if (withImages.length) {
+    lines.push("## 图片附件");
+    lines.push("");
+    for (const tx of withImages) {
+      const label = `${tx.date}${tx.time ? ` ${tx.time}` : ""} · ${tx.category}${tx.note ? ` · ${tx.note}` : ""}`;
+      for (const imagePath of tx.images) {
+        lines.push(`- [[${imagePath}]] — ${escapeMdCell(label)}`);
+      }
+    }
+    lines.push("");
+  }
   return lines.join("\n");
 }
 
 function buildCsv(list) {
-  const rows = [["日期", "类型", "分类", "账户", "备注", "金额", "创建时间"]];
+  const rows = [["日期", "时间", "类型", "分类", "账户", "备注", "地点", "纬度", "经度", "金额", "图片", "创建时间"]];
   for (const tx of sortTransactions(list || [])) {
     rows.push([
       tx.date,
+      tx.time || "",
       tx.type === "income" ? "收入" : "支出",
       tx.category,
       tx.account,
       tx.note || "",
+      itemLocation(tx),
+      tx.lat == null ? "" : tx.lat,
+      tx.lon == null ? "" : tx.lon,
       Number(tx.amount).toFixed(2),
+      (tx.images || []).join(" | "),
       new Date(Number(tx.createdAt) || Date.now()).toISOString(),
     ]);
   }
@@ -517,6 +998,200 @@ function bindTextCommit(inputEl, commit) {
 /* ------------------------------------------------------------------ */
 /* 账本数据层                                                          */
 /* ------------------------------------------------------------------ */
+
+function initAutoFillState(form) {
+  form._autoDate = form.dateEl ? form.dateEl.value : "";
+  form._autoTime = form.timeEl ? form.timeEl.value : "";
+  form._autoLocation = form.locationEl ? form.locationEl.value : "";
+  form._autoFilledDate = false;
+  form._autoFilledTime = false;
+  form._autoFilledLocation = false;
+}
+
+function shouldExifReplace(form, current, lastAuto, kind, isDate) {
+  if (form.initial) {
+    if (isDate) return false;
+    return !current;
+  }
+  if (form["_autoFilled" + kind]) return false;
+  return !current || current === lastAuto;
+}
+
+function applyExifToForm(form, exif) {
+  if (!form || !exif || !form.plugin || form.plugin.settings.autoReadExif === false) return;
+  const applied = [];
+  if (exif.date && form.dateEl && shouldExifReplace(form, form.dateEl.value, form._autoDate, "Date", true)) {
+    form.dateEl.value = exif.date;
+    form._autoDate = exif.date;
+    form._autoFilledDate = true;
+    applied.push("日期");
+  }
+  if (exif.time && form.timeEl && shouldExifReplace(form, form.timeEl.value, form._autoTime, "Time", false)) {
+    form.timeEl.value = exif.time;
+    form._autoTime = exif.time;
+    form._autoFilledTime = true;
+    applied.push("时间");
+  }
+  if (exif.lat != null && exif.lon != null && form.locationEl) {
+    const coords = formatCoords(exif.lat, exif.lon);
+    if (shouldExifReplace(form, form.locationEl.value, form._autoLocation, "Location", false)) {
+      form.lat = exif.lat;
+      form.lon = exif.lon;
+      form.locationEl.value = coords;
+      form._autoLocation = coords;
+      form._autoFilledLocation = true;
+      applied.push("位置");
+      if (form.plugin.settings.autoGeocode !== false && typeof form.plugin.reverseGeocode === "function") {
+        form.plugin
+          .reverseGeocode(exif.lat, exif.lon)
+          .then((name) => {
+            if (name && form.locationEl && form.locationEl.value === coords) {
+              form.locationEl.value = name;
+              form._autoLocation = name;
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  }
+  if (applied.length) new Notice(`已从图片读取：${applied.join("、")}`);
+}
+
+class ImageAttachments {
+  constructor(plugin, opts) {
+    const options = opts || {};
+    this.plugin = plugin;
+    this.images = Array.isArray(options.initial) ? options.initial.slice() : [];
+    this.onExif = typeof options.onExif === "function" ? options.onExif : null;
+    this.onChange = typeof options.onChange === "function" ? options.onChange : null;
+    this.containerEl = null;
+    this.thumbsEl = null;
+    this.statusEl = null;
+    this.fileInput = null;
+    this._importing = false;
+  }
+
+  render(container) {
+    this.containerEl = container;
+    const head = container.createDiv({ cls: "ledger-images-head" });
+    head.createSpan({ cls: "ledger-images-label", text: "图片" });
+    const addButton = head.createEl("button", {
+      cls: "ledger-attach-btn",
+      text: "添加图片",
+      attr: { type: "button" },
+    });
+    this.fileInput = container.createEl("input", {
+      cls: "ledger-file-input is-hidden",
+      attr: { type: "file", accept: "image/*", multiple: "" },
+    });
+    addButton.addEventListener("click", (event) => {
+      if (event && event.preventDefault) event.preventDefault();
+      if (this.fileInput) this.fileInput.click();
+    });
+    this.fileInput.addEventListener("change", () => {
+      const files = this.fileInput.files ? Array.from(this.fileInput.files) : [];
+      this.fileInput.value = "";
+      if (files.length) void this.handleFiles(files);
+    });
+    this.statusEl = container.createDiv({ cls: "ledger-images-status" });
+    this.thumbsEl = container.createDiv({ cls: "ledger-thumbs" });
+    this.renderThumbs();
+    return container;
+  }
+
+  setImages(paths) {
+    this.images = Array.isArray(paths) ? paths.slice() : [];
+    this.renderThumbs();
+  }
+
+  getImages() {
+    return this.images.slice();
+  }
+
+  clear() {
+    this.images = [];
+    if (this.statusEl) this.statusEl.setText("");
+    this.renderThumbs();
+    if (this.onChange) this.onChange([]);
+  }
+
+  setStatus(text) {
+    if (this.statusEl) this.statusEl.setText(text || "");
+  }
+
+  async handleFiles(files) {
+    if (this._importing) return;
+    this._importing = true;
+    const list = Array.from(files || []);
+    if (list.length) this.setStatus(`正在导入 ${list.length} 张图片…`);
+    try {
+      for (const file of list) {
+        if (!file) continue;
+        const result = await this.plugin.importImageFile(file);
+        if (!result) continue;
+        this.images.push(result.path);
+        this.renderThumbs();
+        if (this.onChange) this.onChange(this.getImages());
+        if (result.exif && this.onExif) this.onExif(result.exif, result.path);
+      }
+      if (list.length) {
+        this.setStatus("已导入图片");
+        window.setTimeout(() => this.setStatus(""), 2500);
+      }
+    } catch (error) {
+      console.error("[ledger-book] 导入图片失败", error);
+      this.setStatus(`导入失败：${errMsg(error)}`);
+      new Notice(`导入图片失败：${errMsg(error)}`);
+    } finally {
+      this._importing = false;
+    }
+  }
+
+  renderThumbs() {
+    if (!this.thumbsEl) return;
+    this.thumbsEl.empty();
+    if (!this.images.length) {
+      this.thumbsEl.createSpan({ cls: "ledger-thumbs-empty", text: "可添加小票/商品图，自动读取拍摄时间与位置" });
+      return;
+    }
+    for (const imagePath of this.images) {
+      const wrap = this.thumbsEl.createDiv({ cls: "ledger-thumb" });
+      const url = typeof this.plugin.getImageUrl === "function" ? this.plugin.getImageUrl(imagePath) : "";
+      if (url) {
+        const img = wrap.createEl("img", { attr: { src: url, alt: "图片", loading: "lazy" } });
+        img.addEventListener("click", (event) => {
+          if (event) {
+            if (event.preventDefault) event.preventDefault();
+            if (event.stopPropagation) event.stopPropagation();
+          }
+          new ImagePreviewModal(this.plugin.app, imagePath, url).open();
+        });
+        img.addEventListener("error", () => {
+          wrap.addClass("is-missing");
+          wrap.setAttr("title", `无法预览：${imagePath}`);
+        });
+      } else {
+        wrap.addClass("is-missing");
+        wrap.createSpan({ cls: "ledger-thumb-missing", text: "图" });
+        wrap.setAttr("title", imagePath);
+      }
+      const remove = wrap.createEl("button", {
+        cls: "ledger-thumb-remove",
+        text: "×",
+        attr: { type: "button", "aria-label": "移除图片", title: "移除图片" },
+      });
+      remove.addEventListener("click", (event) => {
+        if (event) {
+          if (event.preventDefault) event.preventDefault();
+          if (event.stopPropagation) event.stopPropagation();
+        }
+        this.images = this.images.filter((path) => path !== imagePath);
+        this.renderThumbs();
+        if (this.onChange) this.onChange(this.getImages());
+      });
+    }
+  }
+}
 
 class LedgerStore {
   constructor(plugin) {
@@ -649,6 +1324,120 @@ class LedgerStore {
   }
 }
 
+class TodoStore {
+  constructor(plugin) {
+    this.plugin = plugin;
+    this.items = [];
+    this.error = null;
+    this._queue = Promise.resolve();
+  }
+
+  get app() {
+    return this.plugin.app;
+  }
+
+  get folder() {
+    return normalizeFolder(this.plugin.settings.folder);
+  }
+
+  get filePath() {
+    return normalizePath(`${this.folder}/to-buy.json`);
+  }
+
+  async load() {
+    const adapter = this.app.vault.adapter;
+    try {
+      if (await adapter.exists(this.filePath)) {
+        const raw = await adapter.read(this.filePath);
+        this.items = parseToBuy(raw);
+      } else {
+        this.items = [];
+      }
+      this.error = null;
+    } catch (error) {
+      this.error = error;
+      console.error("[ledger-book] 读取待买清单失败", error);
+    }
+    return this.items;
+  }
+
+  assertWritable() {
+    if (this.error) throw new Error("待买文件读取失败，请先修复或检查数据文件");
+  }
+
+  async save() {
+    const run = async () => {
+      await this.plugin.store.ensureFolder(this.folder);
+      const payload = JSON.stringify(
+        {
+          version: DATA_VERSION,
+          updatedAt: new Date().toISOString(),
+          items: this.items,
+        },
+        null,
+        2
+      );
+      await this.app.vault.adapter.write(this.filePath, payload);
+    };
+    this._queue = this._queue.then(run, run);
+    return this._queue;
+  }
+
+  async add(input) {
+    this.assertWritable();
+    const item = normalizeToBuyItem({ ...input, id: generateId(), createdAt: Date.now(), done: false, doneAt: null });
+    if (!item) throw new Error("无效的待买数据");
+    this.items.push(item);
+    try {
+      await this.save();
+    } catch (error) {
+      this.items = this.items.filter((entry) => entry.id !== item.id);
+      throw error;
+    }
+    this.plugin.scheduleRefresh();
+    return item;
+  }
+
+  async update(id, patch) {
+    this.assertWritable();
+    const index = this.items.findIndex((entry) => entry.id === id);
+    if (index < 0) throw new Error("未找到这条待买");
+    const previous = this.items[index];
+    const merged = normalizeToBuyItem({ ...previous, ...patch, id, createdAt: previous.createdAt });
+    if (!merged) throw new Error("无效的待买数据");
+    this.items[index] = merged;
+    try {
+      await this.save();
+    } catch (error) {
+      this.items[index] = previous;
+      throw error;
+    }
+    this.plugin.scheduleRefresh();
+    return merged;
+  }
+
+  async setDone(id, done) {
+    const flag = Boolean(done);
+    return this.update(id, { done: flag, doneAt: flag ? Date.now() : null });
+  }
+
+  async remove(id) {
+    this.assertWritable();
+    const index = this.items.findIndex((entry) => entry.id === id);
+    if (index < 0) return false;
+    const previous = this.items[index];
+    this.items.splice(index, 1);
+    try {
+      await this.save();
+    } catch (error) {
+      this.items.splice(index, 0, previous);
+      throw error;
+    }
+    this.plugin.scheduleRefresh();
+    return true;
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* 记账表单（视图 / 快速记账 / 编辑共用一个组件）                       */
 /* ------------------------------------------------------------------ */
@@ -672,7 +1461,12 @@ class EntryForm {
     this.categoryEl = null;
     this.accountEl = null;
     this.dateEl = null;
+    this.timeEl = null;
+    this.locationEl = null;
     this.noteEl = null;
+    this.attachments = null;
+    this.lat = null;
+    this.lon = null;
     this.submitEl = null;
     this._submitting = false;
   }
@@ -727,12 +1521,30 @@ class EntryForm {
     dateField.createSpan({ cls: "ledger-field-label", text: "日期" });
     this.dateEl = dateField.createEl("input", { cls: "ledger-date", attr: { type: "date", "aria-label": "日期" } });
 
-    const noteField = grid.createEl("label", { cls: "ledger-field" });
+    const timeField = grid.createEl("label", { cls: "ledger-field" });
+    timeField.createSpan({ cls: "ledger-field-label", text: "时间" });
+    this.timeEl = timeField.createEl("input", { cls: "ledger-time", attr: { type: "time", "aria-label": "时间" } });
+
+    const noteField = grid.createEl("label", { cls: "ledger-field ledger-field-wide" });
     noteField.createSpan({ cls: "ledger-field-label", text: "备注" });
     this.noteEl = noteField.createEl("input", {
       cls: "ledger-note",
       attr: { type: "text", placeholder: "可选", autocomplete: "off", "aria-label": "备注" },
     });
+
+    const locationField = grid.createEl("label", { cls: "ledger-field ledger-field-wide" });
+    locationField.createSpan({ cls: "ledger-field-label", text: "地点" });
+    this.locationEl = locationField.createEl("input", {
+      cls: "ledger-location",
+      attr: { type: "text", placeholder: "地点 / 地址（可选，导入图片可自动读取）", autocomplete: "off", "aria-label": "地点" },
+    });
+
+    const imagesField = grid.createDiv({ cls: "ledger-field ledger-field-wide ledger-images-field" });
+    this.attachments = new ImageAttachments(this.plugin, {
+      initial: this.initial && Array.isArray(this.initial.images) ? this.initial.images : [],
+      onExif: (exif) => applyExifToForm(this, exif),
+    });
+    this.attachments.render(imagesField);
 
     const actions = form.createDiv({ cls: "ledger-form-actions" });
     this.submitEl = actions.createEl("button", {
@@ -759,10 +1571,18 @@ class EntryForm {
     if (this.initial) {
       this.amountEl.value = formatAmountInput(this.initial.amount);
       this.dateEl.value = this.initial.date || todayStr();
+      this.timeEl.value = normalizeTime(this.initial.time);
       this.noteEl.value = this.initial.note || "";
+      this.locationEl.value = this.initial.location || itemLocation(this.initial) || "";
+      const coords = normalizeLatLon(this.initial.lat, this.initial.lon);
+      this.lat = coords.lat;
+      this.lon = coords.lon;
     } else {
       this.dateEl.value = this.opts.date || todayStr();
+      this.timeEl.value = this.opts.time || nowTimeStr();
+      this.locationEl.value = "";
     }
+    initAutoFillState(this);
 
     this.updateTypeUi();
     this.populateCategoryOptions(
@@ -832,6 +1652,11 @@ class EntryForm {
       category: this.categoryEl.value || "其他",
       account: this.accountEl.value || "现金",
       date: normalizeDate(this.dateEl.value),
+      time: normalizeTime(this.timeEl ? this.timeEl.value : ""),
+      location: this.locationEl ? this.locationEl.value.trim() : "",
+      lat: this.lat,
+      lon: this.lon,
+      images: this.attachments ? this.attachments.getImages() : [],
       note: this.noteEl.value.trim(),
     };
   }
@@ -861,6 +1686,16 @@ class EntryForm {
   resetEntry() {
     if (this.amountEl) this.amountEl.value = "";
     if (this.noteEl) this.noteEl.value = "";
+    if (this.locationEl) this.locationEl.value = "";
+    this.lat = null;
+    this.lon = null;
+    if (this.attachments) this.attachments.clear();
+    this._autoDate = this.dateEl ? this.dateEl.value : "";
+    this._autoTime = this.timeEl ? this.timeEl.value : "";
+    this._autoLocation = "";
+    this._autoFilledDate = false;
+    this._autoFilledTime = false;
+    this._autoFilledLocation = false;
     if (this.amountEl) this.amountEl.focus();
   }
 
@@ -870,12 +1705,200 @@ class EntryForm {
 
   setDate(value) {
     if (this.dateEl) this.dateEl.value = value || todayStr();
+    this._autoDate = this.dateEl ? this.dateEl.value : "";
+  }
+}
+
+class ToBuyForm {
+  constructor(plugin, opts) {
+    const options = opts || {};
+    this.plugin = plugin;
+    this.opts = options;
+    this.initial = options.initial || null;
+    this.submitLabel = options.submitLabel || "加入待买";
+    this.onSubmit = typeof options.onSubmit === "function" ? options.onSubmit : null;
+    this.onDelete = typeof options.onDelete === "function" ? options.onDelete : null;
+    this.formEl = null;
+    this.textEl = null;
+    this.priceEl = null;
+    this.noteEl = null;
+    this.dateEl = null;
+    this.timeEl = null;
+    this.locationEl = null;
+    this.attachments = null;
+    this.submitEl = null;
+    this.lat = null;
+    this.lon = null;
+    this._submitting = false;
+  }
+
+  get settings() {
+    return this.plugin.settings;
+  }
+
+  render(container) {
+    const form = container.createEl("form", { cls: "ledger-form ledger-todo-form" });
+    this.formEl = form;
+
+    const top = form.createDiv({ cls: "ledger-todo-top" });
+    this.textEl = top.createEl("input", {
+      cls: "ledger-todo-text-input",
+      attr: { type: "text", placeholder: "要买什么？", autocomplete: "off", "aria-label": "要买的东西" },
+    });
+    this.priceEl = top.createEl("input", {
+      cls: "ledger-todo-price-input",
+      attr: { type: "text", inputmode: "decimal", placeholder: "预算", autocomplete: "off", "aria-label": "预算" },
+    });
+
+    const noteField = form.createEl("label", { cls: "ledger-field ledger-field-wide" });
+    noteField.createSpan({ cls: "ledger-field-label", text: "备注" });
+    this.noteEl = noteField.createEl("input", {
+      cls: "ledger-note",
+      attr: { type: "text", placeholder: "可选，如品牌 / 规格 / 在哪买", autocomplete: "off", "aria-label": "备注" },
+    });
+
+    const grid = form.createDiv({ cls: "ledger-grid" });
+    const dateField = grid.createEl("label", { cls: "ledger-field" });
+    dateField.createSpan({ cls: "ledger-field-label", text: "日期" });
+    this.dateEl = dateField.createEl("input", { cls: "ledger-date", attr: { type: "date", "aria-label": "日期" } });
+    const timeField = grid.createEl("label", { cls: "ledger-field" });
+    timeField.createSpan({ cls: "ledger-field-label", text: "时间" });
+    this.timeEl = timeField.createEl("input", { cls: "ledger-time", attr: { type: "time", "aria-label": "时间" } });
+    const locationField = grid.createEl("label", { cls: "ledger-field ledger-field-wide" });
+    locationField.createSpan({ cls: "ledger-field-label", text: "地点" });
+    this.locationEl = locationField.createEl("input", {
+      cls: "ledger-location",
+      attr: { type: "text", placeholder: "在哪买 / 地点（可选，导入图片可自动读取）", autocomplete: "off", "aria-label": "地点" },
+    });
+    const imagesField = grid.createDiv({ cls: "ledger-field ledger-field-wide ledger-images-field" });
+    this.attachments = new ImageAttachments(this.plugin, {
+      initial: this.initial && Array.isArray(this.initial.images) ? this.initial.images : [],
+      onExif: (exif) => applyExifToForm(this, exif),
+    });
+    this.attachments.render(imagesField);
+
+    const actions = form.createDiv({ cls: "ledger-form-actions" });
+    this.submitEl = actions.createEl("button", {
+      cls: "ledger-submit mod-cta",
+      text: this.submitLabel,
+      attr: { type: "submit" },
+    });
+    if (this.onDelete) {
+      const deleteButton = actions.createEl("button", {
+        cls: "ledger-delete mod-warning",
+        text: "删除",
+        attr: { type: "button" },
+      });
+      deleteButton.addEventListener("click", () => {
+        if (this.onDelete) this.onDelete();
+      });
+    }
+
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void this.handleSubmit();
+    });
+
+    if (this.initial) {
+      this.textEl.value = this.initial.text || "";
+      this.priceEl.value = Number(this.initial.price) > 0 ? formatAmountInput(this.initial.price) : "";
+      this.noteEl.value = this.initial.note || "";
+      this.dateEl.value = this.initial.date || todayStr();
+      this.timeEl.value = normalizeTime(this.initial.time);
+      this.locationEl.value = this.initial.location || itemLocation(this.initial) || "";
+      const coords = normalizeLatLon(this.initial.lat, this.initial.lon);
+      this.lat = coords.lat;
+      this.lon = coords.lon;
+    } else {
+      this.dateEl.value = this.opts.date || todayStr();
+      this.timeEl.value = this.opts.time || nowTimeStr();
+      this.locationEl.value = "";
+    }
+    initAutoFillState(this);
+    return form;
+  }
+
+  getValues() {
+    const text = this.textEl.value.trim();
+    if (!text) return { error: "请填写要买的东西" };
+    const price = parseAmount(this.priceEl.value);
+    return {
+      text,
+      price: Number.isFinite(price) && price > 0 ? price : 0,
+      note: this.noteEl.value.trim(),
+      date: normalizeDate(this.dateEl.value),
+      time: normalizeTime(this.timeEl.value),
+      location: this.locationEl.value.trim(),
+      lat: this.lat,
+      lon: this.lon,
+      images: this.attachments ? this.attachments.getImages() : [],
+    };
+  }
+
+  async handleSubmit() {
+    if (this._submitting) return;
+    const values = this.getValues();
+    if (values.error) {
+      new Notice(values.error);
+      if (this.textEl) this.textEl.focus();
+      return;
+    }
+    if (!this.onSubmit) return;
+    this._submitting = true;
+    if (this.submitEl) this.submitEl.disabled = true;
+    try {
+      await this.onSubmit(values);
+    } catch (error) {
+      console.error("[ledger-book]", error);
+      new Notice(`操作失败：${errMsg(error)}`);
+    } finally {
+      this._submitting = false;
+      if (this.submitEl) this.submitEl.disabled = false;
+    }
+  }
+
+  resetEntry() {
+    if (this.textEl) this.textEl.value = "";
+    if (this.priceEl) this.priceEl.value = "";
+    if (this.noteEl) this.noteEl.value = "";
+    if (this.locationEl) this.locationEl.value = "";
+    this.lat = null;
+    this.lon = null;
+    if (this.attachments) this.attachments.clear();
+    if (this.dateEl) this.dateEl.value = todayStr();
+    if (this.timeEl) this.timeEl.value = nowTimeStr();
+    initAutoFillState(this);
+    if (this.textEl) this.textEl.focus();
   }
 }
 
 /* ------------------------------------------------------------------ */
 /* 弹窗                                                                */
 /* ------------------------------------------------------------------ */
+
+class ImagePreviewModal extends Modal {
+  constructor(app, path, url) {
+    super(app);
+    this.imagePath = path;
+    this.imageUrl = url || "";
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("ledger-modal");
+    contentEl.addClass("ledger-image-modal");
+    contentEl.createEl("h2", { text: "图片预览" });
+    const wrap = contentEl.createDiv({ cls: "ledger-image-preview" });
+    if (this.imageUrl) wrap.createEl("img", { attr: { src: this.imageUrl, alt: "图片" } });
+    else wrap.createEl("div", { cls: "ledger-empty", text: "无法预览这张图片" });
+    contentEl.createEl("p", { cls: "ledger-image-path", text: this.imagePath });
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
 
 class QuickAddModal extends Modal {
   constructor(app, plugin, type) {
@@ -996,6 +2019,85 @@ class EditTransactionModal extends Modal {
   }
 }
 
+class TodoQuickAddModal extends Modal {
+  constructor(app, plugin) {
+    super(app);
+    this.plugin = plugin;
+    this.form = null;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("ledger-modal");
+    contentEl.createEl("h2", { text: "添加待买" });
+    this.form = new ToBuyForm(this.plugin, {
+      onSubmit: async (values) => {
+        await this.plugin.todoStore.add(values);
+        new Notice(`已加入待买：${values.text}`);
+        this.close();
+      },
+    });
+    this.form.render(contentEl);
+    const textEl = this.form.textEl;
+    if (textEl) {
+      window.setTimeout(() => {
+        try {
+          textEl.focus();
+        } catch (e) {
+          /* ignore */
+        }
+      }, 60);
+    }
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+class TodoEditModal extends Modal {
+  constructor(app, plugin, item) {
+    super(app);
+    this.plugin = plugin;
+    this.item = item;
+    this.form = null;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("ledger-modal");
+    contentEl.createEl("h2", { text: "编辑待买" });
+    this.form = new ToBuyForm(this.plugin, {
+      initial: this.item,
+      submitLabel: "保存修改",
+      onSubmit: async (values) => {
+        await this.plugin.todoStore.update(this.item.id, values);
+        new Notice("已保存修改");
+        this.close();
+      },
+      onDelete: () => {
+        this.close();
+        new ConfirmModal(
+          this.app,
+          "删除这条待买？",
+          `${this.item.text}${this.item.price > 0 ? `（预算 ${formatMoney(this.item.price, this.plugin.settings.currency)}）` : ""}，删除后不可恢复。`,
+          async () => {
+            await this.plugin.todoStore.remove(this.item.id);
+            new Notice("已删除");
+          }
+        ).open();
+      },
+    });
+    this.form.render(contentEl);
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* 侧边栏视图                                                          */
 /* ------------------------------------------------------------------ */
@@ -1007,6 +2109,18 @@ class LedgerView extends ItemView {
     this.month = currentMonth();
     this.breakdownType = "expense";
     this.search = "";
+    this.mode = "ledger";
+    this.modeButtons = {};
+    this.modeBadges = {};
+    this.ledgerPane = null;
+    this.todoPane = null;
+    this.todoForm = null;
+    this.todoActiveEl = null;
+    this.todoDoneEl = null;
+    this.todoDoneWrap = null;
+    this.todoDoneDetails = null;
+    this.todoDoneSummaryEl = null;
+    this.todoCountEl = null;
     this.entryForm = null;
     this.currentList = [];
     this.currentStats = null;
@@ -1078,7 +2192,20 @@ class LedgerView extends ItemView {
 
     this.errorEl = root.createDiv({ cls: "ledger-error-banner is-hidden" });
 
-    const monthBar = root.createDiv({ cls: "ledger-monthbar" });
+    const modeTabs = root.createDiv({ cls: "ledger-mode-tabs" });
+    for (const mode of ["ledger", "todo"]) {
+      const tab = modeTabs.createEl("button", {
+        cls: "ledger-mode-tab",
+        text: mode === "ledger" ? "记账" : "待买",
+        attr: { type: "button" },
+      });
+      if (mode === "todo") this.modeBadges.todo = tab.createSpan({ cls: "ledger-mode-badge is-hidden" });
+      tab.addEventListener("click", () => this.setMode(mode));
+      this.modeButtons[mode] = tab;
+    }
+    const ledgerPane = (this.ledgerPane = root.createDiv({ cls: "ledger-pane ledger-pane-ledger" }));
+
+    const monthBar = ledgerPane.createDiv({ cls: "ledger-monthbar" });
     this.iconButton(monthBar, "chevron-left", "上个月", () => this.setMonth(shiftMonth(this.month, -1)));
     this.monthInput = monthBar.createEl("input", {
       cls: "ledger-month-input",
@@ -1096,25 +2223,25 @@ class LedgerView extends ItemView {
     });
     todayButton.addEventListener("click", () => this.setMonth(currentMonth()));
 
-    const summary = root.createDiv({ cls: "ledger-summary" });
+    const summary = ledgerPane.createDiv({ cls: "ledger-summary" });
     this.incomeValue = this.makeCard(summary, "收入", "income");
     this.expenseValue = this.makeCard(summary, "支出", "expense");
     this.balanceValue = this.makeCard(summary, "结余", "balance");
 
-    this.budgetEl = root.createDiv({ cls: "ledger-budget" });
+    this.budgetEl = ledgerPane.createDiv({ cls: "ledger-budget" });
     const budgetHead = this.budgetEl.createDiv({ cls: "ledger-budget-head" });
     this.budgetTitleEl = budgetHead.createSpan({ cls: "ledger-budget-title" });
     this.budgetTextEl = budgetHead.createSpan({ cls: "ledger-budget-text" });
     const budgetTrack = this.budgetEl.createDiv({ cls: "ledger-bar-track" });
     this.budgetFillEl = budgetTrack.createDiv({ cls: "ledger-bar-fill" });
 
-    const formCard = root.createDiv({ cls: "ledger-form-card" });
+    const formCard = ledgerPane.createDiv({ cls: "ledger-form-card" });
     this.entryForm = new EntryForm(this.plugin, {
       onSubmit: async (values) => this.handleAdd(values),
     });
     this.entryForm.render(formCard);
 
-    const breakdownSection = root.createDiv({ cls: "ledger-section" });
+    const breakdownSection = ledgerPane.createDiv({ cls: "ledger-section" });
     const breakdownHead = breakdownSection.createDiv({ cls: "ledger-section-head" });
     breakdownHead.createSpan({ cls: "ledger-section-title", text: "分类统计" });
     const tabs = breakdownHead.createDiv({ cls: "ledger-mini-tabs" });
@@ -1133,7 +2260,7 @@ class LedgerView extends ItemView {
     }
     this.breakdownEl = breakdownSection.createDiv({ cls: "ledger-breakdown" });
 
-    const listSection = root.createDiv({ cls: "ledger-section" });
+    const listSection = ledgerPane.createDiv({ cls: "ledger-section" });
     const listHead = listSection.createDiv({ cls: "ledger-section-head" });
     listHead.createSpan({ cls: "ledger-section-title", text: "本月明细" });
     this.countEl = listHead.createSpan({ cls: "ledger-count" });
@@ -1148,13 +2275,41 @@ class LedgerView extends ItemView {
     });
     this.listEl = listSection.createDiv({ cls: "ledger-list" });
 
-    const footer = root.createDiv({ cls: "ledger-footer" });
+    const footer = ledgerPane.createDiv({ cls: "ledger-footer" });
     const reportButton = footer.createEl("button", { cls: "ledger-footer-btn", text: "生成月报", attr: { type: "button" } });
     reportButton.addEventListener("click", () => this.exportReport());
     const csvButton = footer.createEl("button", { cls: "ledger-footer-btn", text: "导出 CSV", attr: { type: "button" } });
     csvButton.addEventListener("click", () => this.exportCsv());
     const dataButton = footer.createEl("button", { cls: "ledger-footer-btn", text: "数据文件", attr: { type: "button" } });
     dataButton.addEventListener("click", () => this.plugin.openDataFile());
+
+    const todoPane = (this.todoPane = root.createDiv({ cls: "ledger-pane ledger-pane-todo is-hidden" }));
+    const todoFormCard = todoPane.createDiv({ cls: "ledger-form-card" });
+    this.todoForm = new ToBuyForm(this.plugin, {
+      onSubmit: async (values) => this.handleTodoAdd(values),
+    });
+    this.todoForm.render(todoFormCard);
+    const todoSection = todoPane.createDiv({ cls: "ledger-section ledger-todo-section" });
+    const todoHead = todoSection.createDiv({ cls: "ledger-section-head" });
+    todoHead.createSpan({ cls: "ledger-section-title", text: "待买清单" });
+    this.todoCountEl = todoHead.createSpan({ cls: "ledger-count" });
+    this.todoActiveEl = todoSection.createDiv({ cls: "ledger-todo-list" });
+    this.todoDoneWrap = todoPane.createDiv({ cls: "ledger-todo-done-wrap is-hidden" });
+    this.todoDoneDetails = this.todoDoneWrap.createEl("details", { cls: "ledger-todo-done" });
+    this.todoDoneSummaryEl = this.todoDoneDetails.createEl("summary", { cls: "ledger-todo-done-summary" });
+    this.todoDoneEl = this.todoDoneDetails.createDiv({ cls: "ledger-todo-list ledger-todo-done-list" });
+    this.setMode(this.mode, true);
+  }
+
+  setMode(mode, skipRefresh) {
+    const next = mode === "todo" ? "todo" : "ledger";
+    this.mode = next;
+    if (this.ledgerPane) this.ledgerPane.toggleClass("is-hidden", next !== "ledger");
+    if (this.todoPane) this.todoPane.toggleClass("is-hidden", next !== "todo");
+    for (const [key, button] of Object.entries(this.modeButtons || {})) {
+      button.toggleClass("is-active", key === next);
+    }
+    if (!skipRefresh) this.refresh();
   }
 
   refresh() {
@@ -1174,15 +2329,18 @@ class LedgerView extends ItemView {
     this.updateBreakdownTabs();
     this.renderBreakdown();
     this.renderList();
+    this.refreshTodo();
     this.renderError();
     this.plugin.updateStatusBar();
   }
 
   renderError() {
     if (!this.errorEl) return;
-    const error = this.plugin.store.error;
-    this.errorEl.toggleClass("is-hidden", !error);
-    if (error) this.errorEl.setText(`账本文件读取失败，暂时无法记账：${errMsg(error)}`);
+    const messages = [];
+    if (this.plugin.store && this.plugin.store.error) messages.push(`账本：${errMsg(this.plugin.store.error)}`);
+    if (this.plugin.todoStore && this.plugin.todoStore.error) messages.push(`待买：${errMsg(this.plugin.todoStore.error)}`);
+    this.errorEl.toggleClass("is-hidden", !messages.length);
+    if (messages.length) this.errorEl.setText(`数据文件读取失败，暂时无法写入：${messages.join("；")}`);
   }
 
   renderBudget(stats) {
@@ -1245,9 +2403,16 @@ class LedgerView extends ItemView {
     if (this.search) {
       const query = this.search;
       list = list.filter((tx) =>
-        [tx.category, tx.note, tx.account, Number(tx.amount).toFixed(2), tx.type === "income" ? "收入" : "支出"].some((value) =>
-          String(value).toLowerCase().includes(query)
-        )
+        [
+          tx.category,
+          tx.note,
+          tx.account,
+          tx.location,
+          itemLocation(tx),
+          tx.time,
+          Number(tx.amount).toFixed(2),
+          tx.type === "income" ? "收入" : "支出",
+        ].some((value) => String(value == null ? "" : value).toLowerCase().includes(query))
       );
     }
     if (this.countEl) {
@@ -1269,7 +2434,8 @@ class LedgerView extends ItemView {
       if (day.income > 0) parts.push(`收入 ${formatMoney(day.income, currency)}`);
       head.createSpan({ cls: "ledger-day-total", text: parts.join(" · ") });
       for (const tx of day.items) {
-        const row = group.createDiv({
+        const item = group.createDiv({ cls: "ledger-item" });
+        const row = item.createDiv({
           cls: "ledger-row",
           attr: { tabindex: "0", role: "button", "aria-label": `编辑 ${tx.category} ${formatMoney(tx.amount, currency)}` },
         });
@@ -1278,7 +2444,11 @@ class LedgerView extends ItemView {
         const title = main.createDiv({ cls: "ledger-row-title" });
         title.createSpan({ cls: "ledger-row-cat", text: tx.category });
         if (tx.note) title.createSpan({ cls: "ledger-row-note", text: tx.note });
-        main.createDiv({ cls: "ledger-row-sub", text: `${tx.account} · ${tx.type === "income" ? "收入" : "支出"}` });
+        const metaParts = [tx.account];
+        if (tx.time) metaParts.push(tx.time);
+        const location = itemLocation(tx);
+        if (location) metaParts.push(`📍 ${location}`);
+        main.createDiv({ cls: "ledger-row-sub", text: metaParts.join(" · ") });
         row.createDiv({
           cls: `ledger-row-amount ${tx.type}`,
           text: `${tx.type === "income" ? "+" : "-"}${formatMoney(tx.amount, currency)}`,
@@ -1291,8 +2461,110 @@ class LedgerView extends ItemView {
         row.addEventListener("keydown", (event) => {
           if (event.key === "Enter" || event.key === " ") openEdit(event);
         });
+        if (Array.isArray(tx.images) && tx.images.length) this.renderItemThumbs(item, tx.images);
       }
     }
+  }
+
+  renderItemThumbs(container, images) {
+    const wrap = container.createDiv({ cls: "ledger-thumbs ledger-row-thumbs" });
+    for (const imagePath of images) {
+      const thumb = wrap.createDiv({ cls: "ledger-thumb ledger-thumb-sm" });
+      const url = this.plugin.getImageUrl(imagePath);
+      if (url) {
+        const img = thumb.createEl("img", { attr: { src: url, alt: "图片", loading: "lazy" } });
+        img.addEventListener("click", (event) => {
+          if (event) {
+            if (event.preventDefault) event.preventDefault();
+            if (event.stopPropagation) event.stopPropagation();
+          }
+          new ImagePreviewModal(this.app, imagePath, url).open();
+        });
+        img.addEventListener("error", () => {
+          thumb.addClass("is-missing");
+          thumb.setAttr("title", `无法预览：${imagePath}`);
+        });
+      } else {
+        thumb.addClass("is-missing");
+        thumb.createSpan({ cls: "ledger-thumb-missing", text: "图" });
+      }
+    }
+  }
+
+  refreshTodo() {
+    if (!this.todoActiveEl || !this.plugin.todoStore) return;
+    const items = this.plugin.todoStore.items || [];
+    const active = sortToBuyItems(items.filter((item) => !item.done));
+    const done = items
+      .filter((item) => item.done)
+      .sort((a, b) => (Number(b.doneAt) || 0) - (Number(a.doneAt) || 0) || (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+    if (this.modeBadges.todo) {
+      this.modeBadges.todo.setText(String(active.length));
+      this.modeBadges.todo.toggleClass("is-hidden", active.length === 0);
+    }
+    if (this.todoCountEl) this.todoCountEl.setText(`未买 ${active.length} 件${done.length ? ` · 已完成 ${done.length} 件` : ""}`);
+    this.todoActiveEl.empty();
+    if (!active.length) {
+      this.todoActiveEl.createDiv({
+        cls: "ledger-empty",
+        text: items.length ? "没有待买的东西了，全部勾完啦 ✨" : "还没有待买，先在上面加一条吧",
+      });
+    } else {
+      for (const item of active) this.renderTodoItem(item, this.todoActiveEl);
+    }
+    this.todoDoneEl.empty();
+    this.todoDoneWrap.toggleClass("is-hidden", done.length === 0);
+    if (this.todoDoneSummaryEl) this.todoDoneSummaryEl.setText(`已完成 ${done.length} 件`);
+    for (const item of done) this.renderTodoItem(item, this.todoDoneEl);
+  }
+
+  renderTodoItem(item, container) {
+    const currency = this.plugin.settings.currency || "¥";
+    const row = container.createDiv({ cls: `ledger-todo-item${item.done ? " is-done" : ""}` });
+    const checkbox = row.createEl("input", {
+      cls: "ledger-todo-check",
+      attr: { type: "checkbox", "aria-label": item.done ? "标记为未买" : "标记为已买" },
+    });
+    checkbox.checked = Boolean(item.done);
+    checkbox.addEventListener("change", async () => {
+      const checked = checkbox.checked;
+      try {
+        await this.plugin.todoStore.setDone(item.id, checked);
+        this.refresh();
+      } catch (error) {
+        console.error("[ledger-book]", error);
+        new Notice(`更新待买失败：${errMsg(error)}`);
+        checkbox.checked = !checked;
+      }
+    });
+    const main = row.createDiv({ cls: "ledger-todo-main" });
+    const title = main.createDiv({ cls: "ledger-todo-title" });
+    title.createSpan({ cls: "ledger-todo-text", text: item.text });
+    if (Number(item.price) > 0) title.createSpan({ cls: "ledger-todo-price", text: formatMoney(item.price, currency) });
+    const metaParts = [];
+    if (item.date) metaParts.push(`${dayLabel(item.date)}${item.time ? ` ${item.time}` : ""}`);
+    const location = itemLocation(item);
+    if (location) metaParts.push(`📍 ${location}`);
+    if (metaParts.length) main.createDiv({ cls: "ledger-todo-meta", text: metaParts.join(" · ") });
+    if (item.note) main.createDiv({ cls: "ledger-todo-note", text: item.note });
+    if (Array.isArray(item.images) && item.images.length) this.renderItemThumbs(main, item.images);
+    const editButton = row.createEl("button", {
+      cls: "ledger-todo-edit",
+      text: "⋯",
+      attr: { type: "button", "aria-label": "编辑待买", title: "编辑" },
+    });
+    editButton.addEventListener("click", (event) => {
+      if (event && event.stopPropagation) event.stopPropagation();
+      new TodoEditModal(this.app, this.plugin, item).open();
+    });
+    main.addEventListener("click", () => new TodoEditModal(this.app, this.plugin, item).open());
+  }
+
+  async handleTodoAdd(values) {
+    await this.plugin.todoStore.add(values);
+    this.todoForm.resetEntry();
+    this.refresh();
+    new Notice(`已加入待买：${values.text}`);
   }
 
   setMonth(month) {
@@ -1431,12 +2703,12 @@ class LedgerSettingTab extends PluginSettingTab {
     containerEl.createEl("h2", { text: "记账本设置" });
     containerEl.createEl("p", {
       cls: "setting-item-description",
-      text: `当前账本：${this.plugin.store.filePath}（${this.plugin.store.transactions.length} 笔）。数据保存在库内的 JSON 文件中，随库同步。`,
+      text: `当前账本：${this.plugin.store.filePath}（${this.plugin.store.transactions.length} 笔）；待买：${this.plugin.todoStore.filePath}（${this.plugin.todoStore.items.length} 条）；图片：${normalizePath(`${this.plugin.settings.folder}/附件`)}。数据保存在库内，随库同步。`,
     });
 
     new Setting(containerEl)
       .setName("数据文件夹")
-      .setDesc("账本与月报的保存位置，默认“记账”。修改后会把旧账本迁移到新文件夹（同名记录自动合并）。")
+      .setDesc("账本、待买与月报的保存位置，默认“记账”。修改后会把 transactions.json 和 to-buy.json 迁移到新文件夹（按记录 id 合并）；已导入的图片路径保持不变。")
       .addText((text) => {
         text.setPlaceholder("记账").setValue(this.plugin.settings.folder);
         bindTextCommit(text.inputEl, async () => {
@@ -1470,6 +2742,28 @@ class LedgerSettingTab extends PluginSettingTab {
           this.plugin.settings.monthlyBudget = Number.isFinite(value) && value > 0 ? value : 0;
           await this.plugin.saveSettings();
           text.setValue(String(this.plugin.settings.monthlyBudget));
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("图片读取 EXIF")
+      .setDesc("导入图片时自动读取拍摄时间与 GPS 位置，并填入时间 / 地点。")
+      .addToggle((toggle) => {
+        toggle.setValue(this.plugin.settings.autoReadExif !== false);
+        toggle.onChange(async (value) => {
+          this.plugin.settings.autoReadExif = Boolean(value);
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("坐标转地名")
+      .setDesc("读取到 GPS 后，把坐标发送到 BigDataCloud / OpenStreetMap 获取地名。关闭则只保存坐标。")
+      .addToggle((toggle) => {
+        toggle.setValue(this.plugin.settings.autoGeocode !== false);
+        toggle.onChange(async (value) => {
+          this.plugin.settings.autoGeocode = Boolean(value);
+          await this.plugin.saveSettings();
         });
       });
 
@@ -1532,7 +2826,7 @@ class LedgerSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("状态栏")
-      .setDesc("在状态栏显示本月支出。")
+      .setDesc("在状态栏显示本月支出与未买数量。")
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.settings.showStatusBar !== false);
         toggle.onChange(async (value) => {
@@ -1556,19 +2850,32 @@ class LedgerPlugin extends Plugin {
   async onload() {
     await this.loadSettings();
     this.store = new LedgerStore(this);
+    this.todoStore = new TodoStore(this);
     this.blockRefreshers = new Set();
     this._refreshTimer = null;
     this.statusBarEl = null;
     await this.store.load();
+    await this.todoStore.load();
 
     this.registerView(VIEW_TYPE, (leaf) => new LedgerView(leaf, this));
 
     this.addRibbonIcon("wallet", "打开记账本", () => this.activateView());
+    this.addRibbonIcon("shopping-cart", "打开待买清单", () => this.activateView("todo"));
 
     this.addCommand({
       id: "open-ledger",
       name: "打开记账本",
       callback: () => this.activateView(),
+    });
+    this.addCommand({
+      id: "open-todo",
+      name: "打开待买清单",
+      callback: () => this.activateView("todo"),
+    });
+    this.addCommand({
+      id: "quick-add-todo",
+      name: "快速添加待买",
+      callback: () => new TodoQuickAddModal(this.app, this).open(),
     });
     this.addCommand({
       id: "quick-add-expense",
@@ -1621,16 +2928,24 @@ class LedgerPlugin extends Plugin {
 
     this.registerEvent(
       this.app.vault.on("modify", (file) => {
-        if (file && file.path === this.store.filePath) {
+        if (!file) return;
+        if (file.path === this.store.filePath) {
           this.store.load().then(() => this.scheduleRefresh());
+        } else if (file.path === this.todoStore.filePath) {
+          this.todoStore.load().then(() => this.scheduleRefresh());
         }
       })
     );
     this.registerEvent(
       this.app.vault.on("delete", (file) => {
-        if (file && file.path === this.store.filePath) {
+        if (!file) return;
+        if (file.path === this.store.filePath) {
           this.store.transactions = [];
           this.store.error = null;
+          this.scheduleRefresh();
+        } else if (file.path === this.todoStore.filePath) {
+          this.todoStore.items = [];
+          this.todoStore.error = null;
           this.scheduleRefresh();
         }
       })
@@ -1654,6 +2969,8 @@ class LedgerPlugin extends Plugin {
     merged.currency = normalizeCurrency(merged.currency);
     merged.monthlyBudget = Math.max(0, Number(merged.monthlyBudget) || 0);
     merged.showStatusBar = merged.showStatusBar !== false;
+    merged.autoReadExif = merged.autoReadExif !== false;
+    merged.autoGeocode = merged.autoGeocode !== false;
     merged.expenseCategories = normalizeCategories(merged.expenseCategories, DEFAULT_SETTINGS.expenseCategories);
     merged.incomeCategories = normalizeCategories(merged.incomeCategories, DEFAULT_SETTINGS.incomeCategories);
     merged.accounts = normalizeCategories(merged.accounts, DEFAULT_SETTINGS.accounts);
@@ -1665,6 +2982,8 @@ class LedgerPlugin extends Plugin {
     this.settings.currency = normalizeCurrency(this.settings.currency);
     this.settings.monthlyBudget = Math.max(0, Number(this.settings.monthlyBudget) || 0);
     this.settings.showStatusBar = this.settings.showStatusBar !== false;
+    this.settings.autoReadExif = this.settings.autoReadExif !== false;
+    this.settings.autoGeocode = this.settings.autoGeocode !== false;
     this.settings.expenseCategories = normalizeCategories(this.settings.expenseCategories, DEFAULT_SETTINGS.expenseCategories);
     this.settings.incomeCategories = normalizeCategories(this.settings.incomeCategories, DEFAULT_SETTINGS.incomeCategories);
     this.settings.accounts = normalizeCategories(this.settings.accounts, DEFAULT_SETTINGS.accounts);
@@ -1672,7 +2991,7 @@ class LedgerPlugin extends Plugin {
     this.scheduleRefresh();
   }
 
-  async activateView() {
+  async activateView(mode) {
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE);
     let leaf = leaves.length ? leaves[0] : null;
     if (!leaf) {
@@ -1681,6 +3000,10 @@ class LedgerPlugin extends Plugin {
       await leaf.setViewState({ type: VIEW_TYPE, active: true });
     }
     this.app.workspace.revealLeaf(leaf);
+    const view = leaf.view;
+    if (view && typeof view.setMode === "function" && (mode === "ledger" || mode === "todo")) {
+      view.setMode(mode);
+    }
   }
 
   openSettings() {
@@ -1733,8 +3056,12 @@ class LedgerPlugin extends Plugin {
     }
     const stats = summarize(monthTransactions(this.store.transactions, currentMonth()));
     const currency = this.settings.currency || "¥";
-    this.statusBarEl.setText(`本月支出 ${formatMoney(stats.expense, currency)}`);
-    this.statusBarEl.setAttr("aria-label", `本月收入 ${formatMoney(stats.income, currency)}，结余 ${formatMoney(stats.balance, currency)}`);
+    const activeTodo = this.todoStore ? this.todoStore.items.filter((item) => !item.done).length : 0;
+    this.statusBarEl.setText(`本月支出 ${formatMoney(stats.expense, currency)}${activeTodo ? ` · 待买 ${activeTodo}` : ""}`);
+    this.statusBarEl.setAttr(
+      "aria-label",
+      `本月收入 ${formatMoney(stats.income, currency)}，结余 ${formatMoney(stats.balance, currency)}，待买 ${activeTodo} 件`
+    );
   }
 
   async setDataFolder(rawFolder) {
@@ -1742,25 +3069,37 @@ class LedgerPlugin extends Plugin {
     const prev = this.settings.folder;
     if (next === prev) return;
     const adapter = this.app.vault.adapter;
-    const oldPath = normalizePath(`${prev}/transactions.json`);
-    const newPath = normalizePath(`${next}/transactions.json`);
+    const oldTxPath = normalizePath(`${prev}/transactions.json`);
+    const newTxPath = normalizePath(`${next}/transactions.json`);
+    const oldTodoPath = normalizePath(`${prev}/to-buy.json`);
+    const newTodoPath = normalizePath(`${next}/to-buy.json`);
     try {
-      let merged = this.store.transactions.slice();
-      if (await adapter.exists(oldPath)) {
-        merged = parseTransactions(await adapter.read(oldPath));
+      let transactions = this.store.transactions.slice();
+      if (await adapter.exists(oldTxPath)) transactions = parseTransactions(await adapter.read(oldTxPath));
+      if (oldTxPath !== newTxPath && (await adapter.exists(newTxPath))) {
+        transactions = mergeTransactions(parseTransactions(await adapter.read(newTxPath)), transactions);
       }
-      if (oldPath !== newPath && (await adapter.exists(newPath))) {
-        merged = mergeTransactions(parseTransactions(await adapter.read(newPath)), merged);
+      let todoItems = this.todoStore.items.slice();
+      if (await adapter.exists(oldTodoPath)) todoItems = parseToBuy(await adapter.read(oldTodoPath));
+      if (oldTodoPath !== newTodoPath && (await adapter.exists(newTodoPath))) {
+        todoItems = mergeToBuy(parseToBuy(await adapter.read(newTodoPath)), todoItems);
       }
-      this.store.transactions = merged;
+      this.store.transactions = transactions;
+      this.todoStore.items = todoItems;
       this.settings.folder = next;
       await this.saveSettings();
       await this.store.save();
-      if (oldPath !== newPath && (await adapter.exists(oldPath))) {
-        try {
-          await adapter.remove(oldPath);
-        } catch (error) {
-          console.warn("[ledger-book] 旧账本文件未能删除", error);
+      await this.todoStore.save();
+      for (const [oldPath, newPath] of [
+        [oldTxPath, newTxPath],
+        [oldTodoPath, newTodoPath],
+      ]) {
+        if (oldPath !== newPath && (await adapter.exists(oldPath))) {
+          try {
+            await adapter.remove(oldPath);
+          } catch (error) {
+            console.warn("[ledger-book] 旧数据文件未能删除", oldPath, error);
+          }
         }
       }
       this.scheduleRefresh();
@@ -1770,6 +3109,7 @@ class LedgerPlugin extends Plugin {
       try {
         await this.saveData(this.settings);
         await this.store.load();
+        await this.todoStore.load();
       } catch (restoreError) {
         console.error("[ledger-book] 恢复原文件夹失败", restoreError);
       }
@@ -1806,6 +3146,76 @@ class LedgerPlugin extends Plugin {
     return path;
   }
 
+  getImageUrl(imagePath) {
+    if (!imagePath) return "";
+    try {
+      return this.app.vault.adapter.getResourcePath(normalizePath(imagePath));
+    } catch (error) {
+      console.warn("[ledger-book] 无法获取图片地址", imagePath, error);
+      return "";
+    }
+  }
+
+  async uniqueAttachmentPath(folder, baseName, extension) {
+    const adapter = this.app.vault.adapter;
+    let index = 0;
+    while (index < 10000) {
+      const suffix = index === 0 ? "" : `-${index}`;
+      const candidate = normalizePath(`${folder}/${baseName}${suffix}${extension}`);
+      if (!this.app.vault.getAbstractFileByPath(candidate) && !(await adapter.exists(candidate))) return candidate;
+      index += 1;
+    }
+    throw new Error("无法生成唯一的附件文件名");
+  }
+
+  async importImageFile(file) {
+    if (!isImageFile(file)) throw new Error("不是图片文件");
+    const folder = normalizePath(`${this.settings.folder}/附件`);
+    await this.store.ensureFolder(folder);
+    const buffer = await readFileBuffer(file);
+    const exif = this.settings.autoReadExif !== false ? extractExifFromBuffer(buffer) : null;
+    const extension = imageExtensionFor(file);
+    const baseName = imageBaseName(file);
+    const path = await this.uniqueAttachmentPath(folder, baseName, extension);
+    await this.app.vault.createBinary(path, buffer);
+    return { path, exif };
+  }
+
+  async reverseGeocode(lat, lon) {
+    if (this.settings.autoGeocode === false) return "";
+    if (typeof fetch !== "function") return "";
+    const latitude = Number(lat);
+    const longitude = Number(lon);
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return "";
+    const run = async (url) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      try {
+        const response = await fetch(url, {
+          method: "GET",
+          headers: { Accept: "application/json", "Accept-Language": "zh-CN,zh;q=0.9" },
+          signal: controller.signal,
+        });
+        if (!response.ok) return null;
+        return await response.json();
+      } catch (error) {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const bigData = await run(
+      `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${encodeURIComponent(latitude)}&longitude=${encodeURIComponent(longitude)}&localityLanguage=zh`
+    );
+    const name = formatGeocodeName(bigData);
+    if (name) return name;
+    const nominatim = await run(
+      `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(latitude)}&lon=${encodeURIComponent(longitude)}&accept-language=zh-CN&zoom=16`
+    );
+    if (nominatim && nominatim.display_name) return String(nominatim.display_name);
+    return "";
+  }
+
   openDataFile() {
     const file = this.app.vault.getAbstractFileByPath(this.store.filePath);
     if (file instanceof TFile) {
@@ -1834,6 +3244,11 @@ LedgerPlugin.__internals = {
   formatNumber,
   formatMoney,
   formatAmountInput,
+  nowTimeStr,
+  normalizeTime,
+  formatCoords,
+  formatGeocodeName,
+  itemLocation,
   normalizeDate,
   normalizeFolder,
   normalizeCurrency,
@@ -1842,21 +3257,44 @@ LedgerPlugin.__internals = {
   categoriesFor,
   iconForCategory,
   generateId,
+  normalizeImages,
+  normalizeLatLon,
   normalizeTransaction,
+  normalizeToBuyItem,
   parseTransactions,
+  parseToBuy,
   mergeTransactions,
+  mergeToBuy,
   sortTransactions,
+  sortToBuyItems,
   monthTransactions,
   summarize,
   groupByDate,
   parseLedgerBlock,
   buildReportMarkdown,
   buildCsv,
+  extractExifFromBuffer,
+  parseJpegExif,
+  parsePngExif,
+  parseTiffExif,
+  sanitizeFileName,
+  isImageFile,
+  imageExtensionFor,
+  imageBaseName,
+  readFileBuffer,
+  initAutoFillState,
+  applyExifToForm,
   EntryForm,
+  ToBuyForm,
+  ImageAttachments,
+  ImagePreviewModal,
   QuickAddModal,
   ConfirmModal,
   EditTransactionModal,
+  TodoQuickAddModal,
+  TodoEditModal,
   LedgerStore,
+  TodoStore,
   LedgerView,
   LedgerBlockChild,
   LedgerSettingTab,
