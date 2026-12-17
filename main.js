@@ -1068,7 +1068,6 @@ class LedgerView extends ItemView {
     root.empty();
 
     const header = root.createDiv({ cls: "ledger-header" });
-    header.createDiv({ cls: "ledger-heading", text: "记账本" });
     const headerActions = header.createDiv({ cls: "ledger-header-actions" });
     this.iconButton(headerActions, "refresh-cw", "刷新", async () => {
       await this.plugin.store.load();

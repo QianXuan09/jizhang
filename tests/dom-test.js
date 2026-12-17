@@ -148,6 +148,17 @@ class Plugin {
   async saveData(data) {
     this._data = data;
   }
+  addRibbonIcon() {
+    return new FakeEl("div");
+  }
+  addCommand() {}
+  addSettingTab() {}
+  registerView() {}
+  registerEvent() {}
+  registerMarkdownCodeBlockProcessor() {}
+  addStatusBarItem() {
+    return new FakeEl("div");
+  }
 }
 class PluginSettingTab {
   constructor(app, plugin) {
@@ -370,7 +381,9 @@ function makePlugin(initial) {
     await view.onOpen();
 
     const text = view.contentEl.getText();
-    assert.ok(text.includes("记账本"));
+    assert.ok(text.includes("收入"));
+    assert.ok(text.includes("支出"));
+    assert.ok(text.includes("结余"));
     assert.ok(text.includes("¥1,000.00"));
     assert.ok(text.includes("¥25.00"));
     assert.ok(text.includes("¥975.00"));
@@ -424,6 +437,65 @@ function makePlugin(initial) {
     assert.ok(container.getText().includes("共 2 笔"));
     child.onunload();
     assert.strictEqual(plugin.blockRefreshers.size, 0);
+  });
+
+  await test("LedgerPlugin.onload / onunload 生命周期", async () => {
+    const files = new Map();
+    const folders = new Map();
+    const vault = {
+      adapter: {
+        async exists(path) {
+          return files.has(path) || folders.has(path);
+        },
+        async read(path) {
+          return files.get(path);
+        },
+        async write(path, data) {
+          files.set(path, String(data));
+        },
+        async mkdir(path) {
+          folders.set(path, new TFolder(path));
+        },
+        async remove(path) {
+          files.delete(path);
+        },
+      },
+      getAbstractFileByPath(path) {
+        return folders.get(path) || null;
+      },
+      async createFolder(path) {
+        folders.set(path, new TFolder(path));
+      },
+      on() {
+        return {};
+      },
+    };
+    const workspace = {
+      onLayoutReady(callback) {
+        callback();
+      },
+      getLeavesOfType() {
+        return [];
+      },
+      getRightLeaf() {
+        return null;
+      },
+      getLeaf() {
+        return {
+          async setViewState() {},
+          async openFile() {},
+        };
+      },
+      revealLeaf() {},
+    };
+    const app = { vault, workspace, setting: {} };
+    const plugin = new LedgerPlugin(app, { id: "ledger-book" });
+    await plugin.onload();
+    assert.ok(plugin.store);
+    assert.strictEqual(plugin.settings.folder, "记账");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.strictEqual(plugin.store.transactions.length, 0);
+    plugin.onunload();
   });
 
   console.log(`\n${passed} DOM tests passed`);

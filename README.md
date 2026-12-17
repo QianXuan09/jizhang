@@ -207,7 +207,7 @@ title: 我的账本
 
 ```bash
 node tests/test.js       # 纯函数 + 数据层（13 项）
-node tests/dom-test.js   # 视图 / 表单 / 代码块渲染（5 项）
+node tests/dom-test.js   # 视图 / 表单 / 代码块 / 生命周期（6 项）
 ```
 
 测试用最小化的 `obsidian` 模块替身，不需要安装依赖。
@@ -223,6 +223,11 @@ tests/        Node 测试
 ```
 
 ## 更新日志
+
+### 1.0.1
+
+- 去掉侧边栏视图内与标签栏重复的标题，界面更紧凑。
+- 增加插件 `onload` / `onunload` 生命周期测试（共 6 项渲染测试）。
 
 ### 1.0.0
 

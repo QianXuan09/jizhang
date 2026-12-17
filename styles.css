@@ -9,15 +9,9 @@
 .ledger-view .ledger-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 8px;
   margin-bottom: 8px;
-}
-
-.ledger-view .ledger-heading {
-  font-size: 1.15em;
-  font-weight: 700;
-  letter-spacing: 0.02em;
 }
 
 .ledger-view .ledger-header-actions {
