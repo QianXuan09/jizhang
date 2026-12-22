@@ -233,6 +233,11 @@ function makeExifJpeg() {
     assert.strictEqual(I.weekdayLabel("2026-12-17"), "周四");
     assert.strictEqual(I.normalizeDate("2026-02-30"), I.todayStr());
     assert.strictEqual(I.normalizeDate("2026-02-28"), "2026-02-28");
+    assert.strictEqual(I.isoWeekNumber(new Date(2026, 11, 22)), 52);
+    assert.ok(I.dateLine(new Date(2026, 11, 22)).includes("十二月"));
+    assert.strictEqual(I.normalizeMotion("brief"), "brief");
+    assert.strictEqual(I.normalizeMotion("off"), "off");
+    assert.strictEqual(I.normalizeMotion("anything"), "full");
   });
 
   await test("金额格式化", () => {
@@ -518,12 +523,18 @@ function makeExifJpeg() {
 
   await test("地点格式化、文件名与待买数据", () => {
     assert.strictEqual(I.formatCoords(36.075, 120.32), "36.075000, 120.320000");
+    assert.strictEqual(I.formatCoords(null, null), "");
+    assert.strictEqual(I.formatCoords("", ""), "");
+    assert.deepStrictEqual(I.normalizeLatLon(null, null), { lat: null, lon: null });
+    assert.deepStrictEqual(I.normalizeLatLon("", ""), { lat: null, lon: null });
+    assert.deepStrictEqual(I.normalizeLatLon("36.075", "120.32"), { lat: 36.075, lon: 120.32 });
     assert.strictEqual(
       I.formatGeocodeName({ countryName: "中国", principalSubdivision: "山东省", city: "青岛市", locality: "市南区" }),
       "中国 · 山东省 · 青岛市 · 市南区"
     );
     assert.strictEqual(I.formatGeocodeName(null), "");
     assert.strictEqual(I.itemLocation({ location: "", lat: 36.075, lon: 120.32 }), "36.075000, 120.320000");
+    assert.strictEqual(I.itemLocation({ location: "", lat: null, lon: null }), "");
     assert.strictEqual(I.sanitizeFileName(" a/b:c?.jpg "), "a_b_c_.jpg");
     assert.strictEqual(I.imageBaseName({ name: "小票 2026/12.jpg" }), "小票 2026_12");
     assert.strictEqual(I.imageExtensionFor({ name: "A.JPEG" }), ".jpeg");

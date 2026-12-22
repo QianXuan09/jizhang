@@ -1,9 +1,9 @@
 {
   "id": "ledger-book",
-  "name": "记账本",
-  "version": "1.1.0",
+  "name": "潮线记账",
+  "version": "2.0.0",
   "minAppVersion": "1.4.0",
-  "description": "记账 + 待买清单：支出/收入、时间/地点、导入图片自动读取 EXIF 时间与 GPS、分类统计、月度预算、月报与 CSV 导出。",
+  "description": "潮线风格的手绘记账工作台：记账 / 待买 / 月报三页，支持时间地点、图片导入与 EXIF 时间位置、月度统计与导出。",
   "author": "QianXuan09",
   "authorUrl": "https://github.com/QianXuan09",
   "isDesktopOnly": false

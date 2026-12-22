@@ -1,8 +1,8 @@
 {
   "name": "obsidian-ledger-book",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "记账本：Obsidian 记账插件",
+  "description": "潮线记账：Tideline 风格的手绘 Obsidian 记账工作台",
   "scripts": {
     "test": "node tests/test.js && node tests/dom-test.js"
   },

@@ -224,7 +224,11 @@ Module._load = function (request) {
   return originalLoad.apply(this, arguments);
 };
 
-global.window = { setTimeout: (fn, ms) => setTimeout(fn, ms) };
+global.window = {
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  setInterval: (fn, ms) => setInterval(fn, ms),
+  clearInterval: (id) => clearInterval(id),
+};
 
 const LedgerPlugin = require("../main.js");
 const I = LedgerPlugin.__internals;
@@ -591,18 +595,25 @@ function makePlugin(initial, initialTodo) {
 
     view.setMonth("2026-11");
     assert.strictEqual(view.monthInput.value, "2026-11");
-    assert.strictEqual(view.entryForm.dateEl.value, "2026-11-01");
     assert.ok(view.listEl.getText().includes("这个月还没有记账"));
+    view.setMonth("2026-12");
+    assert.strictEqual(view.monthInput.value, "2026-12");
 
-    /* 待买清单 */
-    assert.ok(view.modeButtons.todo);
-    assert.ok(view.todoPane.hasClass("is-hidden"));
-    view.setMode("todo");
-    assert.ok(!view.todoPane.hasClass("is-hidden"));
-    assert.ok(view.todoPane.getText().includes("待买清单"));
-    assert.ok(view.todoPane.getText().includes("牛奶"));
-    assert.ok(view.todoPane.getText().includes("超市"));
-    assert.strictEqual(view.modeBadges.todo.getText(), "1");
+    assert.strictEqual(view.page, "ledger");
+    assert.ok(view.rootEl.dataset.page === "ledger");
+    assert.ok(view.pageButtons.todo);
+    assert.ok(view.pages.todo.hidden);
+    assert.ok(view.pages.report.hidden);
+
+    view.setPage("todo");
+    assert.strictEqual(view.page, "todo");
+    assert.strictEqual(view.pages.todo.hidden, false);
+    assert.strictEqual(view.pages.ledger.hidden, true);
+    assert.ok(view.pages.todo.getText().includes("待买清单"));
+    assert.ok(view.pages.todo.getText().includes("牛奶"));
+    assert.ok(view.pages.todo.getText().includes("超市"));
+    assert.strictEqual(view.railBadge.getText(), "1");
+    assert.ok(view.pageButtons.todo.hasClass("is-active"));
 
     const checkbox = view.todoActiveEl.findAllByClass("ledger-todo-check")[0];
     assert.ok(checkbox);
@@ -610,8 +621,8 @@ function makePlugin(initial, initialTodo) {
     checkbox.dispatch("change");
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.strictEqual(plugin.todoStore.items[0].done, true);
-    assert.ok(view.todoPane.getText().includes("已完成 1 件"));
-    assert.strictEqual(view.modeBadges.todo.getText(), "0");
+    assert.ok(view.pages.todo.getText().includes("已完成 1 件"));
+    assert.strictEqual(view.railBadge.getText(), "0");
 
     await view.handleTodoAdd({
       text: "面包",
@@ -625,12 +636,19 @@ function makePlugin(initial, initialTodo) {
       images: [],
     });
     assert.strictEqual(plugin.todoStore.items.length, 2);
-    assert.ok(view.todoPane.getText().includes("面包"));
-    assert.strictEqual(view.modeBadges.todo.getText(), "1");
+    assert.ok(view.pages.todo.getText().includes("面包"));
+    assert.strictEqual(view.railBadge.getText(), "1");
 
-    view.setMode("ledger");
-    assert.ok(!view.ledgerPane.hasClass("is-hidden"));
-    assert.ok(view.todoPane.hasClass("is-hidden"));
+    view.setPage("report");
+    assert.strictEqual(view.pages.report.hidden, false);
+    assert.ok(view.pages.report.getText().includes("分类统计"));
+    assert.ok(view.pages.report.getText().includes("生成月报"));
+
+    view.setPage("ledger");
+    assert.strictEqual(view.pages.ledger.hidden, false);
+    assert.ok(view.pages.todo.hidden);
+    assert.ok(view.pages.report.hidden);
+    await view.onClose();
   });
 
   await test("LedgerBlockChild 代码块渲染与刷新", async () => {

@@ -1,9 +1,10 @@
 "use strict";
 
 /*
- * 记账本（Ledger Book）
+ * 潮线记账（Tideline Ledger）
  * 适用于 Obsidian 1.4+，无需构建：直接加载 main.js。
- * 数据保存在库内 JSON 文件（默认 记账/transactions.json），随库同步。
+ * 界面气质参考 Tideline（潮线），代码与插画为原创实现，并把功能精简为记账 / 待买 / 月报三页。
+ * 数据保存在库内 JSON 文件（默认 记账/transactions.json、记账/to-buy.json），随库同步。
  */
 
 const obsidian = require("obsidian");
@@ -29,6 +30,7 @@ const DEFAULT_SETTINGS = {
   currency: "¥",
   monthlyBudget: 0,
   showStatusBar: true,
+  motion: "full",
   autoReadExif: true,
   autoGeocode: true,
   expenseCategories: [
@@ -85,6 +87,116 @@ const CATEGORY_ICONS = {
   报销: "🧾",
   其他: "📦",
 };
+
+/* ------------------------------------------------------------------ */
+/* 潮线风格：纸本 / 夜航配色与手绘素材（原创实现，参考 Tideline 气质）    */
+/* ------------------------------------------------------------------ */
+
+const TL_MONTHS = ["一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"];
+const TL_WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+const TL_ICON_OPEN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
+const TL_ICONS = {
+  ledger:
+    TL_ICON_OPEN +
+    '<path d="M3.5 5.5c2.7-.7 5.3-.3 8.5 1.5 3.2-1.8 5.8-2.2 8.5-1.5v12c-2.7-.6-5.3-.2-8.5 1.6-3.2-1.8-5.8-2.2-8.5-1.6z"/><path d="M12 7v12"/><path d="M6 9.5c1.6-.2 2.8 0 4 .7M6 13c1.6-.2 2.8 0 4 .7M14 10.2c1.2-.7 2.4-.9 4-.7M14 13.7c1.2-.7 2.4-.9 4-.7"/></svg>',
+  todo:
+    TL_ICON_OPEN +
+    '<path d="M4.5 9.5h15l-1.7 9.2c-.1.6-.6 1-1.2 1H7.4c-.6 0-1.1-.4-1.2-1z"/><path d="M8.5 9.5c0-2.4 1.4-4.5 3.5-4.5s3.5 2.1 3.5 4.5"/><path d="M8.5 13.5c1.1.6 2.3.9 3.5.9s2.4-.3 3.5-.9"/></svg>',
+  report:
+    TL_ICON_OPEN +
+    '<path d="M4 19.5c4.5-.7 9.5-.7 16 0"/><path d="M7 16.5v-5M12 16.5V7M17 16.5v-8"/><path d="M5 7.5c2.5-.7 5-.7 7.5 0M13 5.5c2-.4 4-.3 6 .2" opacity=".45"/></svg>',
+  settings:
+    TL_ICON_OPEN +
+    '<circle cx="12" cy="12" r="5.2"/><circle cx="12" cy="12" r="1.6"/><path d="M12 3v3.5M12 17.5V21M3 12h3.5M17.5 12H21M5.6 5.6l2.5 2.5M15.9 15.9l2.5 2.5M18.4 5.6l-2.5 2.5M8.1 15.9l-2.5 2.5"/></svg>',
+  quill:
+    TL_ICON_OPEN +
+    '<path d="M19.5 4.5c-6.8.6-11.7 4-14.5 11.5 4.7-.7 8.4-2.6 11.2-6"/><path d="M5 19c3.2-4.7 7-8.3 11.5-10.8"/><path d="M15.5 8.5l2.5 2.5"/></svg>',
+};
+
+const TL_PAGE_LABELS = { ledger: "记账", todo: "待买", report: "月报" };
+const TL_PAGE_ORDER = ["ledger", "todo", "report"];
+const TL_PAGE_ANGLE = { ledger: 0, todo: 112, report: 224 };
+
+function buildCompassSvg() {
+  let ticks = "";
+  for (let i = 0; i < 16; i += 1) {
+    const angle = (i * Math.PI) / 8;
+    const inner = i % 4 === 0 ? 22 : 24;
+    const x1 = (32 + Math.sin(angle) * inner).toFixed(1);
+    const y1 = (32 - Math.cos(angle) * inner).toFixed(1);
+    const x2 = (32 + Math.sin(angle) * 27).toFixed(1);
+    const y2 = (32 - Math.cos(angle) * 27).toFixed(1);
+    ticks += `<line class="${i % 4 === 0 ? "tl-compass-tick tl-compass-tick-major" : "tl-compass-tick"}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`;
+  }
+  return `<svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true"><circle class="tl-compass-ring" cx="32" cy="32" r="27"/><g class="tl-compass-ticks">${ticks}</g><g class="tl-compass-needle"><path d="M32 13 L28 35 L32 32 L36 35 Z"/><path d="M32 32 L32 49"/></g><circle class="tl-compass-dot" cx="32" cy="32" r="2"/></svg>`;
+}
+const TL_COMPASS_SVG = buildCompassSvg();
+
+const TL_SCENE_SVG = `
+<svg class="tl-scene" viewBox="0 0 1200 220" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+  <g class="tl-scene-ink">
+    <circle class="tl-scene-sun tl-draw" pathLength="1" cx="936" cy="56" r="22" style="animation-delay:.05s"/>
+    <path class="tl-draw" pathLength="1" d="M780 84 q 6 -7 12 0 q 6 -7 12 0" style="animation-delay:.35s"/>
+    <path class="tl-draw" pathLength="1" d="M820 64 q 5 -6 10 0 q 5 -6 10 0" style="animation-delay:.45s"/>
+    <path class="tl-horizon" d="M14 178 C 120 172 220 174 310 176 S 520 171 640 175 S 860 180 980 174 S 1120 172 1188 176" stroke-dasharray="4 5"/>
+    <path class="tl-draw" pathLength="1" d="M34 178 C 36 169 52 164 70 164 C 90 158 112 158 130 164 C 148 164 164 168 172 178" style="animation-delay:.2s"/>
+    <path class="tl-draw" pathLength="1" d="M94 162 L 98 121 L 119 121 L 124 162" style="animation-delay:.3s"/>
+    <path class="tl-draw" pathLength="1" d="M95 121 L 96 108 L 120 108 L 121 121" style="animation-delay:.36s"/>
+    <path class="tl-draw" pathLength="1" d="M108 108 L 108 95" style="animation-delay:.4s"/>
+    <path class="tl-draw tl-fill-paper" pathLength="1" d="M100 95 L 116 95 L 112 85 L 104 85 Z" style="animation-delay:.42s"/>
+    <path class="tl-draw" pathLength="1" d="M99 133 L 120 133 M 98 147 L 122 147" opacity=".65" style="animation-delay:.38s"/>
+    <circle class="tl-lighthouse-lamp" cx="108" cy="113" r="3.6"/>
+    <path class="tl-beam" d="M114 96 L 296 54 L 316 82 L 122 105 Z"/>
+    <g class="tl-boat" data-ambient="bob">
+      <path class="tl-draw" pathLength="1" d="M556 168 C 598 180 662 180 704 168" style="animation-delay:.5s"/>
+      <path class="tl-draw" pathLength="1" d="M574 165 C 600 169 650 169 682 164" opacity=".6" style="animation-delay:.55s"/>
+      <path class="tl-draw" pathLength="1" d="M628 164 L 628 86" style="animation-delay:.58s"/>
+      <path class="tl-fill-now tl-sail" d="M634 96 C 666 108 692 130 702 154 C 678 156 654 156 634 154 Z"/>
+      <path class="tl-draw" pathLength="1" d="M622 96 C 592 112 576 132 572 152 C 592 154 608 154 622 153" style="animation-delay:.62s"/>
+      <path class="tl-draw tl-fill-paper" pathLength="1" d="M628 86 L 660 96 L 628 99 Z" style="animation-delay:.66s"/>
+    </g>
+    <g class="tl-waves" data-ambient="lap">
+      <path class="tl-draw" pathLength="1" d="M420 172 q 9 -5 18 0 t 18 0 t 18 0" opacity=".55"/>
+      <path class="tl-draw" pathLength="1" d="M742 174 q 9 -5 18 0 t 18 0 t 18 0" opacity=".5"/>
+      <path class="tl-draw" pathLength="1" d="M836 166 q 8 -4 16 0 t 16 0" opacity=".4"/>
+      <path class="tl-draw" pathLength="1" d="M250 180 q 10 -5 20 0 t 20 0" opacity=".45"/>
+      <path class="tl-draw" pathLength="1" d="M1030 180 q 9 -5 18 0 t 18 0" opacity=".4"/>
+    </g>
+    <g class="tl-twinkles" data-ambient="glow">
+      <circle cx="690" cy="48" r="1.4"/><circle cx="740" cy="82" r="1"/><circle cx="1014" cy="96" r="1.3"/>
+      <circle cx="310" cy="64" r="1.1"/><circle cx="886" cy="116" r="1"/>
+    </g>
+  </g>
+</svg>`;
+
+const TL_EMPTY_SVG = `
+<svg class="tl-empty-svg" viewBox="0 0 220 80" aria-hidden="true">
+  <g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M10 58 C 60 50 90 52 130 56 S 190 60 210 56" opacity=".35" stroke-dasharray="4 5"/>
+    <path d="M88 54 C 100 62 128 62 140 54"/>
+    <path d="M112 54 L 112 20"/>
+    <path d="M115 26 C 132 32 142 42 146 50 C 132 51 122 51 115 50 Z" fill="currentColor" fill-opacity=".16"/>
+    <path d="M109 26 C 96 34 88 44 86 50 C 96 51 104 51 110 50"/>
+    <path d="M112 20 L 128 26 L 112 28 Z"/>
+  </g>
+</svg>`;
+
+function isoWeekNumber(date) {
+  const target = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+  const dayNumber = target.getUTCDay() || 7;
+  target.setUTCDate(target.getUTCDate() + 4 - dayNumber);
+  const yearStart = new Date(Date.UTC(target.getUTCFullYear(), 0, 1));
+  return Math.ceil(((target - yearStart) / 86400000 + 1) / 7);
+}
+
+function dateLine(date) {
+  const value = date instanceof Date ? date : new Date();
+  return `${TL_MONTHS[value.getMonth()]} · ${TL_WEEKDAYS[value.getDay()]} · 第 ${isoWeekNumber(value)} 周 · `;
+}
+
+function normalizeMotion(value) {
+  return value === "brief" || value === "off" ? value : "full";
+}
 
 /* ------------------------------------------------------------------ */
 /* 纯函数工具                                                          */
@@ -225,9 +337,10 @@ function normalizeTime(value) {
 }
 
 function formatCoords(lat, lon) {
+  const valid = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value));
+  if (!valid(lat) || !valid(lon)) return "";
   const latitude = Number(lat);
   const longitude = Number(lon);
-  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return "";
   return `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`;
 }
 
@@ -646,9 +759,10 @@ function normalizeImages(value) {
 }
 
 function normalizeLatLon(latValue, lonValue) {
+  const valid = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value));
+  if (!valid(latValue) || !valid(lonValue)) return { lat: null, lon: null };
   const latitude = Number(latValue);
   const longitude = Number(lonValue);
-  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return { lat: null, lon: null };
   if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) return { lat: null, lon: null };
   return { lat: Math.round(latitude * 1e6) / 1e6, lon: Math.round(longitude * 1e6) / 1e6 };
 }
@@ -1618,7 +1732,7 @@ class EntryForm {
     }
     this.categoryEl.empty();
     for (const name of list) {
-      this.categoryEl.createEl("option", { value: name, text: `${iconForCategory(name)} ${name}` });
+      this.categoryEl.createEl("option", { value: name, text: name });
     }
     this.categoryEl.value = wanted && list.includes(wanted) ? wanted : list[0];
   }
@@ -1901,10 +2015,12 @@ class ImagePreviewModal extends Modal {
 }
 
 class QuickAddModal extends Modal {
-  constructor(app, plugin, type) {
+  constructor(app, plugin, type, defaultDate, onSaved) {
     super(app);
     this.plugin = plugin;
     this.presetType = type === "income" ? "income" : "expense";
+    this.defaultDate = defaultDate || "";
+    this.onSaved = typeof onSaved === "function" ? onSaved : null;
     this.form = null;
   }
 
@@ -1915,10 +2031,12 @@ class QuickAddModal extends Modal {
     contentEl.createEl("h2", { text: this.presetType === "income" ? "记一笔收入" : "记一笔支出" });
     this.form = new EntryForm(this.plugin, {
       type: this.presetType,
+      date: this.defaultDate,
       onSubmit: async (values) => {
         await this.plugin.store.add(values);
         new Notice(`已记${values.type === "income" ? "收入" : "支出"} ${formatMoney(values.amount, this.plugin.settings.currency)}`);
         this.close();
+        if (this.onSaved) this.onSaved(values);
       },
     });
     this.form.render(contentEl);
@@ -2109,11 +2227,10 @@ class LedgerView extends ItemView {
     this.month = currentMonth();
     this.breakdownType = "expense";
     this.search = "";
-    this.mode = "ledger";
-    this.modeButtons = {};
-    this.modeBadges = {};
-    this.ledgerPane = null;
-    this.todoPane = null;
+    this.page = "ledger";
+    this.pageButtons = {};
+    this.pages = {};
+    this.railBadge = null;
     this.todoForm = null;
     this.todoActiveEl = null;
     this.todoDoneEl = null;
@@ -2121,7 +2238,6 @@ class LedgerView extends ItemView {
     this.todoDoneDetails = null;
     this.todoDoneSummaryEl = null;
     this.todoCountEl = null;
-    this.entryForm = null;
     this.currentList = [];
     this.currentStats = null;
     this.monthInput = null;
@@ -2129,6 +2245,7 @@ class LedgerView extends ItemView {
     this.expenseValue = null;
     this.balanceValue = null;
     this.budgetEl = null;
+    this.budgetTitleEl = null;
     this.budgetTextEl = null;
     this.budgetFillEl = null;
     this.breakdownEl = null;
@@ -2137,6 +2254,17 @@ class LedgerView extends ItemView {
     this.countEl = null;
     this.searchEl = null;
     this.errorEl = null;
+    this.dayEl = null;
+    this.dateLabelEl = null;
+    this.clockEl = null;
+    this.compassEl = null;
+    this.reportTitleEl = null;
+    this.rootEl = null;
+    this.mainEl = null;
+    this.pagesWrap = null;
+    this._clockTimer = null;
+    this._pageAnim = null;
+    this._pageToken = 0;
   }
 
   getViewType() {
@@ -2144,110 +2272,249 @@ class LedgerView extends ItemView {
   }
 
   getDisplayText() {
-    return "记账本";
+    return "潮线记账";
   }
 
   getIcon() {
-    return "wallet";
+    return "compass";
   }
 
   async onOpen() {
     this.contentEl.addClass("ledger-view");
+    this.contentEl.addClass("tl-root");
+    this.rootEl = this.contentEl;
     this.build();
+    this.updateClock();
     this.refresh();
+    if (this.mainEl) this.mainEl.scrollTop = 0;
+    const tick = () => this.updateClock();
+    if (typeof window !== "undefined" && typeof window.setInterval === "function") {
+      const timer = window.setInterval(tick, 30000);
+      if (typeof this.registerInterval === "function") {
+        this.registerInterval(timer);
+      } else {
+        this._clockTimer = timer;
+      }
+    }
+    this.contentEl.addClass("is-arriving");
+    window.setTimeout(() => {
+      if (this.contentEl) this.contentEl.removeClass("is-arriving");
+    }, 1400);
   }
 
   async onClose() {
+    if (this._clockTimer) {
+      window.clearInterval(this._clockTimer);
+      this._clockTimer = null;
+    }
+    if (this._pageAnim) {
+      for (const animation of this._pageAnim) {
+        try {
+          animation.cancel();
+        } catch (error) {
+          /* ignore */
+        }
+      }
+      this._pageAnim = null;
+    }
     this.contentEl.empty();
   }
 
-  makeCard(parent, label, kind) {
-    const card = parent.createDiv({ cls: `ledger-card ledger-card-${kind}` });
-    card.createDiv({ cls: "ledger-card-label", text: label });
-    return card.createDiv({ cls: `ledger-card-value ledger-value-${kind}` });
+  motionMode() {
+    const mode = normalizeMotion(this.plugin.settings.motion);
+    if (mode === "off") return "off";
+    try {
+      if (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        return "off";
+      }
+    } catch (error) {
+      /* ignore */
+    }
+    return mode;
   }
 
-  iconButton(parent, icon, label, handler) {
-    const button = parent.createEl("button", {
-      cls: "clickable-icon ledger-icon-btn",
-      attr: { type: "button", "aria-label": label, title: label },
-    });
-    setIcon(button, icon);
-    button.addEventListener("click", handler);
-    return button;
+  iconEl(parent, name, cls) {
+    const span = parent.createSpan({ cls: cls || "tl-icon" });
+    span.innerHTML = TL_ICONS[name] || "";
+    return span;
+  }
+
+  updateClock() {
+    const now = new Date();
+    if (this.dayEl) this.dayEl.setText(String(now.getDate()));
+    if (this.dateLabelEl) this.dateLabelEl.setText(dateLine(now));
+    if (this.clockEl) this.clockEl.setText(nowTimeStr(now));
+  }
+
+  makeTotal(parent, label, kind) {
+    const block = parent.createDiv({ cls: `tl-total tl-total-${kind}` });
+    block.createSpan({ cls: "tl-total-label", text: label });
+    return block.createEl("b", { cls: `tl-total-value tl-value-${kind}` });
   }
 
   build() {
     const root = this.contentEl;
     root.empty();
+    this.rootEl = root;
+    root.dataset.page = "ledger";
+    root.dataset.motion = normalizeMotion(this.plugin.settings.motion);
+    this.page = "ledger";
+    this.pageButtons = {};
+    this.pages = {};
+    this.breakdownTabs = {};
 
-    const header = root.createDiv({ cls: "ledger-header" });
-    const headerActions = header.createDiv({ cls: "ledger-header-actions" });
-    this.iconButton(headerActions, "refresh-cw", "刷新", async () => {
-      await this.plugin.store.load();
-      this.refresh();
-      new Notice("已刷新");
-    });
-    this.iconButton(headerActions, "settings", "设置", () => this.plugin.openSettings());
-
-    this.errorEl = root.createDiv({ cls: "ledger-error-banner is-hidden" });
-
-    const modeTabs = root.createDiv({ cls: "ledger-mode-tabs" });
-    for (const mode of ["ledger", "todo"]) {
-      const tab = modeTabs.createEl("button", {
-        cls: "ledger-mode-tab",
-        text: mode === "ledger" ? "记账" : "待买",
-        attr: { type: "button" },
+    const rail = root.createEl("nav", { cls: "tl-rail", attr: { "aria-label": "潮线记账" } });
+    const modules = rail.createDiv({ cls: "tl-modules" });
+    for (const page of TL_PAGE_ORDER) {
+      const button = modules.createEl("button", {
+        cls: "tl-module",
+        attr: { type: "button", "aria-label": TL_PAGE_LABELS[page], title: TL_PAGE_LABELS[page] },
       });
-      if (mode === "todo") this.modeBadges.todo = tab.createSpan({ cls: "ledger-mode-badge is-hidden" });
-      tab.addEventListener("click", () => this.setMode(mode));
-      this.modeButtons[mode] = tab;
+      this.iconEl(button, page);
+      button.createSpan({ cls: "tl-module-label", text: TL_PAGE_LABELS[page] });
+      if (page === "todo") this.railBadge = button.createSpan({ cls: "tl-badge is-hidden" });
+      button.addEventListener("click", () => this.setPage(page));
+      this.pageButtons[page] = button;
     }
-    const ledgerPane = (this.ledgerPane = root.createDiv({ cls: "ledger-pane ledger-pane-ledger" }));
+    const settingsButton = rail.createEl("button", {
+      cls: "tl-module tl-module-settings",
+      attr: { type: "button", "aria-label": "设置", title: "设置" },
+    });
+    this.iconEl(settingsButton, "settings");
+    settingsButton.createSpan({ cls: "tl-module-label", text: "设置" });
+    settingsButton.addEventListener("click", () => this.plugin.openSettings());
 
-    const monthBar = ledgerPane.createDiv({ cls: "ledger-monthbar" });
-    this.iconButton(monthBar, "chevron-left", "上个月", () => this.setMonth(shiftMonth(this.month, -1)));
+    const main = (this.mainEl = root.createDiv({ cls: "tl-main" }));
+
+    const head = main.createEl("header", { cls: "tl-head" });
+    const dateBlock = head.createDiv({ cls: "tl-date" });
+    this.dayEl = dateBlock.createSpan({ cls: "tl-date-day" });
+    const dateCopy = dateBlock.createDiv({ cls: "tl-date-copy" });
+    this.dateLabelEl = dateCopy.createSpan({ cls: "tl-date-label" });
+    this.clockEl = dateCopy.createEl("time", { cls: "tl-clock" });
+
+    const headActions = head.createDiv({ cls: "tl-head-actions" });
+    const quill = headActions.createEl("button", {
+      cls: "tl-quill",
+      attr: { type: "button", "aria-label": "记一笔", title: "记一笔" },
+    });
+    this.iconEl(quill, "quill", "tl-icon tl-quill-icon");
+    quill.createSpan({ cls: "tl-quill-label", text: "记一笔" });
+    quill.addEventListener("click", () => this.openQuickAdd());
+
+    this.compassEl = headActions.createEl("button", {
+      cls: "tl-compass",
+      attr: { type: "button", "aria-label": "罗盘", title: "下一站" },
+    });
+    this.compassEl.innerHTML = TL_COMPASS_SVG;
+    this.compassEl.addEventListener("click", () => {
+      const index = TL_PAGE_ORDER.indexOf(this.page);
+      this.setPage(TL_PAGE_ORDER[(index + 1) % TL_PAGE_ORDER.length]);
+    });
+
+    const hero = main.createDiv({ cls: "tl-hero" });
+    hero.innerHTML = TL_SCENE_SVG;
+
+    this.errorEl = main.createDiv({ cls: "ledger-error-banner tl-error-banner is-hidden" });
+
+    const monthBar = main.createDiv({ cls: "ledger-monthbar tl-monthbar" });
+    const previous = monthBar.createEl("button", {
+      cls: "tl-month-nav",
+      text: "‹",
+      attr: { type: "button", "aria-label": "上个月" },
+    });
+    previous.addEventListener("click", () => this.setMonth(shiftMonth(this.month, -1)));
     this.monthInput = monthBar.createEl("input", {
-      cls: "ledger-month-input",
+      cls: "ledger-month-input tl-month-input",
       attr: { type: "month", "aria-label": "月份" },
     });
     this.monthInput.addEventListener("change", () => {
       if (/^\d{4}-\d{2}$/.test(this.monthInput.value)) this.setMonth(this.monthInput.value);
       else this.monthInput.value = this.month;
     });
-    this.iconButton(monthBar, "chevron-right", "下个月", () => this.setMonth(shiftMonth(this.month, 1)));
+    const next = monthBar.createEl("button", {
+      cls: "tl-month-nav",
+      text: "›",
+      attr: { type: "button", "aria-label": "下个月" },
+    });
+    next.addEventListener("click", () => this.setMonth(shiftMonth(this.month, 1)));
     const todayButton = monthBar.createEl("button", {
-      cls: "ledger-today-btn",
+      cls: "tl-month-today",
       text: "本月",
       attr: { type: "button" },
     });
     todayButton.addEventListener("click", () => this.setMonth(currentMonth()));
 
-    const summary = ledgerPane.createDiv({ cls: "ledger-summary" });
-    this.incomeValue = this.makeCard(summary, "收入", "income");
-    this.expenseValue = this.makeCard(summary, "支出", "expense");
-    this.balanceValue = this.makeCard(summary, "结余", "balance");
+    const totals = main.createDiv({ cls: "ledger-summary tl-totals" });
+    this.incomeValue = this.makeTotal(totals, "收入", "income");
+    this.expenseValue = this.makeTotal(totals, "支出", "expense");
+    this.balanceValue = this.makeTotal(totals, "结余", "balance");
 
-    this.budgetEl = ledgerPane.createDiv({ cls: "ledger-budget" });
-    const budgetHead = this.budgetEl.createDiv({ cls: "ledger-budget-head" });
-    this.budgetTitleEl = budgetHead.createSpan({ cls: "ledger-budget-title" });
-    this.budgetTextEl = budgetHead.createSpan({ cls: "ledger-budget-text" });
-    const budgetTrack = this.budgetEl.createDiv({ cls: "ledger-bar-track" });
-    this.budgetFillEl = budgetTrack.createDiv({ cls: "ledger-bar-fill" });
+    const pagesWrap = (this.pagesWrap = main.createDiv({ cls: "tl-pages" }));
 
-    const formCard = ledgerPane.createDiv({ cls: "ledger-form-card" });
-    this.entryForm = new EntryForm(this.plugin, {
-      onSubmit: async (values) => this.handleAdd(values),
+    /* 记账 */
+    const ledgerPage = pagesWrap.createEl("section", {
+      cls: "tl-page tl-page-ledger",
+      attr: { "data-page": "ledger" },
     });
-    this.entryForm.render(formCard);
+    this.pages.ledger = ledgerPage;
+    const ledgerHead = ledgerPage.createDiv({ cls: "tl-page-head" });
+    ledgerHead.createSpan({ cls: "tl-page-title", text: "本月航迹" });
+    this.countEl = ledgerHead.createSpan({ cls: "tl-count" });
+    const searchWrap = ledgerPage.createDiv({ cls: "ledger-search-wrap tl-search-wrap" });
+    this.searchEl = searchWrap.createEl("input", {
+      cls: "ledger-search tl-search",
+      attr: { type: "search", placeholder: "搜索备注 / 分类 / 地点…", "aria-label": "搜索记录" },
+    });
+    this.searchEl.addEventListener("input", () => {
+      this.search = this.searchEl.value.trim().toLowerCase();
+      this.renderList();
+    });
+    this.listEl = ledgerPage.createDiv({ cls: "ledger-list tl-list" });
 
-    const breakdownSection = ledgerPane.createDiv({ cls: "ledger-section" });
-    const breakdownHead = breakdownSection.createDiv({ cls: "ledger-section-head" });
-    breakdownHead.createSpan({ cls: "ledger-section-title", text: "分类统计" });
-    const tabs = breakdownHead.createDiv({ cls: "ledger-mini-tabs" });
+    /* 待买 */
+    const todoPage = pagesWrap.createEl("section", {
+      cls: "tl-page tl-page-todo",
+      attr: { "data-page": "todo" },
+    });
+    this.pages.todo = todoPage;
+    todoPage.hidden = true;
+    const todoHead = todoPage.createDiv({ cls: "tl-page-head" });
+    todoHead.createSpan({ cls: "tl-page-title", text: "待买清单" });
+    this.todoCountEl = todoHead.createSpan({ cls: "tl-count" });
+    const todoFormBlock = todoPage.createDiv({ cls: "tl-form-block" });
+    this.todoForm = new ToBuyForm(this.plugin, {
+      onSubmit: async (values) => this.handleTodoAdd(values),
+    });
+    this.todoForm.render(todoFormBlock);
+    const todoSection = todoPage.createDiv({ cls: "tl-section ledger-todo-section" });
+    this.todoActiveEl = todoSection.createDiv({ cls: "ledger-todo-list tl-todo-list" });
+    this.todoDoneWrap = todoPage.createDiv({ cls: "ledger-todo-done-wrap tl-todo-done-wrap is-hidden" });
+    this.todoDoneDetails = this.todoDoneWrap.createEl("details", { cls: "ledger-todo-done tl-todo-done" });
+    this.todoDoneSummaryEl = this.todoDoneDetails.createEl("summary", {
+      cls: "ledger-todo-done-summary tl-todo-done-summary",
+    });
+    this.todoDoneEl = this.todoDoneDetails.createDiv({
+      cls: "ledger-todo-list ledger-todo-done-list tl-todo-list",
+    });
+
+    /* 月报 */
+    const reportPage = pagesWrap.createEl("section", {
+      cls: "tl-page tl-page-report",
+      attr: { "data-page": "report" },
+    });
+    this.pages.report = reportPage;
+    reportPage.hidden = true;
+    const reportHead = reportPage.createDiv({ cls: "tl-page-head" });
+    this.reportTitleEl = reportHead.createSpan({ cls: "tl-page-title" });
+    reportHead.createSpan({ cls: "tl-count", text: "预算与分类" });
+    const breakdownSection = reportPage.createDiv({ cls: "tl-section" });
+    const breakdownHead = breakdownSection.createDiv({ cls: "tl-section-head" });
+    breakdownHead.createSpan({ cls: "tl-section-title", text: "分类统计" });
+    const tabs = breakdownHead.createDiv({ cls: "ledger-mini-tabs tl-mini-tabs" });
     for (const type of ["expense", "income"]) {
       const tab = tabs.createEl("button", {
-        cls: "ledger-mini-tab",
+        cls: "ledger-mini-tab tl-mini-tab",
         text: type === "expense" ? "支出" : "收入",
         attr: { type: "button" },
       });
@@ -2258,62 +2525,156 @@ class LedgerView extends ItemView {
       });
       this.breakdownTabs[type] = tab;
     }
-    this.breakdownEl = breakdownSection.createDiv({ cls: "ledger-breakdown" });
+    this.breakdownEl = breakdownSection.createDiv({ cls: "ledger-breakdown tl-breakdown" });
 
-    const listSection = ledgerPane.createDiv({ cls: "ledger-section" });
-    const listHead = listSection.createDiv({ cls: "ledger-section-head" });
-    listHead.createSpan({ cls: "ledger-section-title", text: "本月明细" });
-    this.countEl = listHead.createSpan({ cls: "ledger-count" });
-    const searchWrap = listSection.createDiv({ cls: "ledger-search-wrap" });
-    this.searchEl = searchWrap.createEl("input", {
-      cls: "ledger-search",
-      attr: { type: "search", placeholder: "搜索备注 / 分类 / 账户", "aria-label": "搜索记录" },
-    });
-    this.searchEl.addEventListener("input", () => {
-      this.search = this.searchEl.value.trim().toLowerCase();
-      this.renderList();
-    });
-    this.listEl = listSection.createDiv({ cls: "ledger-list" });
+    this.budgetEl = reportPage.createDiv({ cls: "ledger-budget tl-budget" });
+    const budgetHead = this.budgetEl.createDiv({ cls: "ledger-budget-head tl-budget-head" });
+    this.budgetTitleEl = budgetHead.createSpan({ cls: "ledger-budget-title tl-budget-title" });
+    this.budgetTextEl = budgetHead.createSpan({ cls: "ledger-budget-text tl-budget-text" });
+    const budgetTrack = this.budgetEl.createDiv({ cls: "ledger-bar-track tl-bar-track" });
+    this.budgetFillEl = budgetTrack.createDiv({ cls: "ledger-bar-fill tl-bar-fill" });
 
-    const footer = ledgerPane.createDiv({ cls: "ledger-footer" });
-    const reportButton = footer.createEl("button", { cls: "ledger-footer-btn", text: "生成月报", attr: { type: "button" } });
+    const footer = reportPage.createDiv({ cls: "ledger-footer tl-actions" });
+    const reportButton = footer.createEl("button", {
+      cls: "tl-action",
+      text: "生成月报",
+      attr: { type: "button" },
+    });
     reportButton.addEventListener("click", () => this.exportReport());
-    const csvButton = footer.createEl("button", { cls: "ledger-footer-btn", text: "导出 CSV", attr: { type: "button" } });
+    const csvButton = footer.createEl("button", {
+      cls: "tl-action",
+      text: "导出 CSV",
+      attr: { type: "button" },
+    });
     csvButton.addEventListener("click", () => this.exportCsv());
-    const dataButton = footer.createEl("button", { cls: "ledger-footer-btn", text: "数据文件", attr: { type: "button" } });
+    const dataButton = footer.createEl("button", {
+      cls: "tl-action",
+      text: "数据文件",
+      attr: { type: "button" },
+    });
     dataButton.addEventListener("click", () => this.plugin.openDataFile());
 
-    const todoPane = (this.todoPane = root.createDiv({ cls: "ledger-pane ledger-pane-todo is-hidden" }));
-    const todoFormCard = todoPane.createDiv({ cls: "ledger-form-card" });
-    this.todoForm = new ToBuyForm(this.plugin, {
-      onSubmit: async (values) => this.handleTodoAdd(values),
+    this.updateNav();
+    this.updateCompass();
+  }
+
+  openQuickAdd() {
+    const browserMonth = this.page === "ledger" || this.page === "report";
+    const defaultDate = browserMonth && this.month !== currentMonth() ? `${this.month}-01` : todayStr();
+    new QuickAddModal(this.app, this.plugin, "expense", defaultDate, (values) => {
+      this.month = monthOf(values.date);
+      this.refresh();
+    }).open();
+  }
+
+  setPage(page, options) {
+    const next = TL_PAGE_ORDER.includes(page) ? page : "ledger";
+    if (!this.pages || !this.pages[next]) return;
+    const opts = options || {};
+    if (next === this.page && !opts.instant) return;
+    const previous = this.page;
+    this.page = next;
+    if (this.rootEl) this.rootEl.dataset.page = next;
+    if (this.mainEl) this.mainEl.scrollTop = 0;
+    this.updateNav();
+    this.updateCompass();
+    const oldPage = this.pages[previous];
+    const newPage = this.pages[next];
+    const motion = this.motionMode();
+    const instant =
+      opts.instant ||
+      !oldPage ||
+      !newPage ||
+      oldPage === newPage ||
+      motion === "off" ||
+      typeof oldPage.animate !== "function" ||
+      typeof newPage.animate !== "function";
+    if (instant) {
+      for (const key of TL_PAGE_ORDER) this.pages[key].hidden = key !== next;
+      this.refresh();
+      return;
+    }
+    if (this._pageAnim) {
+      for (const animation of this._pageAnim) {
+        try {
+          animation.cancel();
+        } catch (error) {
+          /* ignore */
+        }
+      }
+      this._pageAnim = null;
+    }
+    const direction = TL_PAGE_ORDER.indexOf(next) > TL_PAGE_ORDER.indexOf(previous) ? 1 : -1;
+    for (const key of TL_PAGE_ORDER) {
+      this.pages[key].hidden = !(key === next || key === previous);
+    }
+    const duration = motion === "brief" ? 260 : 420;
+    const animations = [];
+    animations.push(
+      oldPage.animate(
+        [
+          { opacity: 1, transform: "translateX(0)" },
+          { opacity: 0, transform: `translateX(${-24 * direction}px)` },
+        ],
+        { duration, easing: "cubic-bezier(.65,0,.35,1)", fill: "both" }
+      )
+    );
+    animations.push(
+      newPage.animate(
+        [
+          { opacity: 0, transform: `translateX(${24 * direction}px)` },
+          { opacity: 1, transform: "translateX(0)" },
+        ],
+        { duration: duration + 60, delay: 50, easing: "cubic-bezier(.22,.61,.36,1)", fill: "both" }
+      )
+    );
+    if (motion === "full" && this.pagesWrap && typeof this.pagesWrap.animate === "function") {
+      animations.push(
+        this.pagesWrap.animate(
+          [{ transform: "translateY(6px)" }, { transform: "translateY(0)" }],
+          { duration: duration + 120, easing: "cubic-bezier(.2,.7,.2,1)", fill: "both" }
+        )
+      );
+    }
+    this._pageAnim = animations;
+    const token = (this._pageToken += 1);
+    Promise.all(animations.map((animation) => animation.finished.catch(() => {}))).then(() => {
+      if (this._pageToken !== token) return;
+      for (const key of TL_PAGE_ORDER) this.pages[key].hidden = key !== next;
+      for (const animation of animations) {
+        try {
+          animation.cancel();
+        } catch (error) {
+          /* ignore */
+        }
+      }
+      this._pageAnim = null;
     });
-    this.todoForm.render(todoFormCard);
-    const todoSection = todoPane.createDiv({ cls: "ledger-section ledger-todo-section" });
-    const todoHead = todoSection.createDiv({ cls: "ledger-section-head" });
-    todoHead.createSpan({ cls: "ledger-section-title", text: "待买清单" });
-    this.todoCountEl = todoHead.createSpan({ cls: "ledger-count" });
-    this.todoActiveEl = todoSection.createDiv({ cls: "ledger-todo-list" });
-    this.todoDoneWrap = todoPane.createDiv({ cls: "ledger-todo-done-wrap is-hidden" });
-    this.todoDoneDetails = this.todoDoneWrap.createEl("details", { cls: "ledger-todo-done" });
-    this.todoDoneSummaryEl = this.todoDoneDetails.createEl("summary", { cls: "ledger-todo-done-summary" });
-    this.todoDoneEl = this.todoDoneDetails.createDiv({ cls: "ledger-todo-list ledger-todo-done-list" });
-    this.setMode(this.mode, true);
+    this.refresh();
   }
 
   setMode(mode, skipRefresh) {
-    const next = mode === "todo" ? "todo" : "ledger";
-    this.mode = next;
-    if (this.ledgerPane) this.ledgerPane.toggleClass("is-hidden", next !== "ledger");
-    if (this.todoPane) this.todoPane.toggleClass("is-hidden", next !== "todo");
-    for (const [key, button] of Object.entries(this.modeButtons || {})) {
-      button.toggleClass("is-active", key === next);
+    this.setPage(mode === "todo" ? "todo" : "ledger", { instant: Boolean(skipRefresh) });
+  }
+
+  updateNav() {
+    for (const [page, button] of Object.entries(this.pageButtons || {})) {
+      button.toggleClass("is-active", page === this.page);
+      button.setAttr("aria-current", page === this.page ? "page" : "false");
     }
-    if (!skipRefresh) this.refresh();
+  }
+
+  updateCompass() {
+    if (!this.compassEl) return;
+    if (this.compassEl.style && typeof this.compassEl.style.setProperty === "function") {
+      this.compassEl.style.setProperty("--needle-angle", `${TL_PAGE_ANGLE[this.page] || 0}deg`);
+    }
+    this.compassEl.setAttr("aria-label", `罗盘：${TL_PAGE_LABELS[this.page] || ""}`);
   }
 
   refresh() {
-    if (!this.entryForm || !this.monthInput) return;
+    if (!this.monthInput) return;
+    if (this.rootEl) this.rootEl.dataset.motion = normalizeMotion(this.plugin.settings.motion);
     this.monthInput.value = this.month;
     const list = monthTransactions(this.plugin.store.transactions, this.month);
     const stats = summarize(list);
@@ -2324,7 +2685,7 @@ class LedgerView extends ItemView {
     this.expenseValue.setText(formatMoney(stats.expense, currency));
     this.balanceValue.setText(formatMoney(stats.balance, currency));
     this.balanceValue.toggleClass("is-negative", stats.balance < 0);
-    this.entryForm.reloadOptions();
+    if (this.reportTitleEl) this.reportTitleEl.setText(`${monthLabel(this.month)} 月报`);
     this.renderBudget(stats);
     this.updateBreakdownTabs();
     this.renderBreakdown();
@@ -2344,6 +2705,7 @@ class LedgerView extends ItemView {
   }
 
   renderBudget(stats) {
+    if (!this.budgetEl) return;
     const budget = Number(this.plugin.settings.monthlyBudget) || 0;
     const currency = this.plugin.settings.currency || "¥";
     if (budget <= 0) {
@@ -2360,8 +2722,8 @@ class LedgerView extends ItemView {
     const remain = round2(budget - used);
     this.budgetTextEl.setText(
       over
-        ? `已超支 ${formatMoney(Math.abs(remain), currency)} · 已用 ${(used / budget * 100).toFixed(0)}%`
-        : `剩余 ${formatMoney(remain, currency)} · 已用 ${(used / budget * 100).toFixed(0)}%`
+        ? `已超支 ${formatMoney(Math.abs(remain), currency)} · 已用 ${((used / budget) * 100).toFixed(0)}%`
+        : `剩余 ${formatMoney(remain, currency)} · 已用 ${((used / budget) * 100).toFixed(0)}%`
     );
   }
 
@@ -2385,12 +2747,15 @@ class LedgerView extends ItemView {
       return;
     }
     for (const entry of entries) {
-      const row = this.breakdownEl.createDiv({ cls: `ledger-bar-row is-${this.breakdownType}` });
-      const head = row.createDiv({ cls: "ledger-bar-head" });
-      head.createSpan({ cls: "ledger-bar-name", text: `${iconForCategory(entry.name)} ${entry.name}` });
-      head.createSpan({ cls: "ledger-bar-value", text: `${formatMoney(entry.amount, currency)} · ${Number(entry.percent || 0).toFixed(1)}%` });
-      const track = row.createDiv({ cls: "ledger-bar-track" });
-      const fill = track.createDiv({ cls: "ledger-bar-fill" });
+      const row = this.breakdownEl.createDiv({ cls: `ledger-bar-row tl-bar-row is-${this.breakdownType}` });
+      const head = row.createDiv({ cls: "ledger-bar-head tl-bar-head" });
+      head.createSpan({ cls: "ledger-bar-name tl-bar-name", text: entry.name });
+      head.createSpan({
+        cls: "ledger-bar-value tl-bar-value",
+        text: `${formatMoney(entry.amount, currency)} · ${Number(entry.percent || 0).toFixed(1)}%`,
+      });
+      const track = row.createDiv({ cls: "ledger-bar-track tl-bar-track" });
+      const fill = track.createDiv({ cls: "ledger-bar-fill tl-bar-fill" });
       fill.style.width = `${Math.max(2, Math.min(100, Number(entry.percent) || 0))}%`;
     }
   }
@@ -2419,38 +2784,40 @@ class LedgerView extends ItemView {
       this.countEl.setText(this.search ? `匹配 ${list.length} 笔` : `共 ${list.length} 笔`);
     }
     if (!list.length) {
-      this.listEl.createDiv({
-        cls: "ledger-empty",
-        text: this.search ? "没有匹配的记录" : "这个月还没有记账，先在上面记一笔吧",
+      const empty = this.listEl.createDiv({ cls: "ledger-empty tl-empty" });
+      const art = empty.createDiv({ cls: "tl-empty-art" });
+      art.innerHTML = TL_EMPTY_SVG;
+      empty.createDiv({
+        cls: "tl-empty-text",
+        text: this.search ? "没有匹配的记录" : "这个月还没有记账，点右上角「记一笔」开始吧",
       });
       return;
     }
     for (const day of groupByDate(list)) {
-      const group = this.listEl.createDiv({ cls: "ledger-day" });
-      const head = group.createDiv({ cls: "ledger-day-head" });
-      head.createSpan({ cls: "ledger-day-date", text: `${dayLabel(day.date)} ${weekdayLabel(day.date)}` });
+      const group = this.listEl.createDiv({ cls: "ledger-day tl-day" });
+      const head = group.createDiv({ cls: "ledger-day-head tl-day-head" });
+      head.createSpan({ cls: "ledger-day-date tl-day-date", text: `${dayLabel(day.date)} ${weekdayLabel(day.date)}` });
       const parts = [];
       if (day.expense > 0) parts.push(`支出 ${formatMoney(day.expense, currency)}`);
       if (day.income > 0) parts.push(`收入 ${formatMoney(day.income, currency)}`);
-      head.createSpan({ cls: "ledger-day-total", text: parts.join(" · ") });
+      head.createSpan({ cls: "ledger-day-total tl-day-total", text: parts.join(" · ") });
       for (const tx of day.items) {
-        const item = group.createDiv({ cls: "ledger-item" });
+        const item = group.createDiv({ cls: "ledger-item tl-item" });
         const row = item.createDiv({
-          cls: "ledger-row",
+          cls: "ledger-row tl-row",
           attr: { tabindex: "0", role: "button", "aria-label": `编辑 ${tx.category} ${formatMoney(tx.amount, currency)}` },
         });
-        row.createDiv({ cls: "ledger-row-icon", text: iconForCategory(tx.category) });
-        const main = row.createDiv({ cls: "ledger-row-main" });
-        const title = main.createDiv({ cls: "ledger-row-title" });
-        title.createSpan({ cls: "ledger-row-cat", text: tx.category });
-        if (tx.note) title.createSpan({ cls: "ledger-row-note", text: tx.note });
+        row.createSpan({ cls: "tl-row-time", text: tx.time || "--:--" });
+        const main = row.createDiv({ cls: "ledger-row-main tl-row-main" });
+        const title = main.createDiv({ cls: "ledger-row-title tl-row-title" });
+        title.createSpan({ cls: "ledger-row-cat tl-row-cat", text: tx.category });
+        if (tx.note) title.createSpan({ cls: "ledger-row-note tl-row-note", text: tx.note });
         const metaParts = [tx.account];
-        if (tx.time) metaParts.push(tx.time);
         const location = itemLocation(tx);
-        if (location) metaParts.push(`📍 ${location}`);
-        main.createDiv({ cls: "ledger-row-sub", text: metaParts.join(" · ") });
+        if (location) metaParts.push(location);
+        main.createDiv({ cls: "ledger-row-sub tl-row-sub", text: metaParts.join(" · ") });
         row.createDiv({
-          cls: `ledger-row-amount ${tx.type}`,
+          cls: `ledger-row-amount tl-row-amount ${tx.type}`,
           text: `${tx.type === "income" ? "+" : "-"}${formatMoney(tx.amount, currency)}`,
         });
         const openEdit = (event) => {
@@ -2467,9 +2834,9 @@ class LedgerView extends ItemView {
   }
 
   renderItemThumbs(container, images) {
-    const wrap = container.createDiv({ cls: "ledger-thumbs ledger-row-thumbs" });
+    const wrap = container.createDiv({ cls: "ledger-thumbs ledger-row-thumbs tl-thumbs" });
     for (const imagePath of images) {
-      const thumb = wrap.createDiv({ cls: "ledger-thumb ledger-thumb-sm" });
+      const thumb = wrap.createDiv({ cls: "ledger-thumb ledger-thumb-sm tl-thumb" });
       const url = this.plugin.getImageUrl(imagePath);
       if (url) {
         const img = thumb.createEl("img", { attr: { src: url, alt: "图片", loading: "lazy" } });
@@ -2498,16 +2865,16 @@ class LedgerView extends ItemView {
     const done = items
       .filter((item) => item.done)
       .sort((a, b) => (Number(b.doneAt) || 0) - (Number(a.doneAt) || 0) || (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
-    if (this.modeBadges.todo) {
-      this.modeBadges.todo.setText(String(active.length));
-      this.modeBadges.todo.toggleClass("is-hidden", active.length === 0);
+    if (this.railBadge) {
+      this.railBadge.setText(String(active.length));
+      this.railBadge.toggleClass("is-hidden", active.length === 0);
     }
     if (this.todoCountEl) this.todoCountEl.setText(`未买 ${active.length} 件${done.length ? ` · 已完成 ${done.length} 件` : ""}`);
     this.todoActiveEl.empty();
     if (!active.length) {
       this.todoActiveEl.createDiv({
         cls: "ledger-empty",
-        text: items.length ? "没有待买的东西了，全部勾完啦 ✨" : "还没有待买，先在上面加一条吧",
+        text: items.length ? "没有待买的东西了，全部勾完啦" : "还没有待买，先在上面加一条吧",
       });
     } else {
       for (const item of active) this.renderTodoItem(item, this.todoActiveEl);
@@ -2520,12 +2887,14 @@ class LedgerView extends ItemView {
 
   renderTodoItem(item, container) {
     const currency = this.plugin.settings.currency || "¥";
-    const row = container.createDiv({ cls: `ledger-todo-item${item.done ? " is-done" : ""}` });
-    const checkbox = row.createEl("input", {
+    const row = container.createDiv({ cls: `ledger-todo-item tl-todo-item${item.done ? " is-done" : ""}` });
+    const checkWrap = row.createEl("label", { cls: "ledger-check tl-check" });
+    const checkbox = checkWrap.createEl("input", {
       cls: "ledger-todo-check",
       attr: { type: "checkbox", "aria-label": item.done ? "标记为未买" : "标记为已买" },
     });
     checkbox.checked = Boolean(item.done);
+    checkWrap.createDiv({ cls: "ledger-check-mark tl-check-mark" });
     checkbox.addEventListener("change", async () => {
       const checked = checkbox.checked;
       try {
@@ -2537,19 +2906,19 @@ class LedgerView extends ItemView {
         checkbox.checked = !checked;
       }
     });
-    const main = row.createDiv({ cls: "ledger-todo-main" });
-    const title = main.createDiv({ cls: "ledger-todo-title" });
-    title.createSpan({ cls: "ledger-todo-text", text: item.text });
-    if (Number(item.price) > 0) title.createSpan({ cls: "ledger-todo-price", text: formatMoney(item.price, currency) });
+    const main = row.createDiv({ cls: "ledger-todo-main tl-todo-main" });
+    const title = main.createDiv({ cls: "ledger-todo-title tl-todo-title" });
+    title.createSpan({ cls: "ledger-todo-text tl-todo-text", text: item.text });
+    if (Number(item.price) > 0) title.createSpan({ cls: "ledger-todo-price tl-todo-price", text: formatMoney(item.price, currency) });
     const metaParts = [];
     if (item.date) metaParts.push(`${dayLabel(item.date)}${item.time ? ` ${item.time}` : ""}`);
     const location = itemLocation(item);
-    if (location) metaParts.push(`📍 ${location}`);
-    if (metaParts.length) main.createDiv({ cls: "ledger-todo-meta", text: metaParts.join(" · ") });
-    if (item.note) main.createDiv({ cls: "ledger-todo-note", text: item.note });
+    if (location) metaParts.push(location);
+    if (metaParts.length) main.createDiv({ cls: "ledger-todo-meta tl-todo-meta", text: metaParts.join(" · ") });
+    if (item.note) main.createDiv({ cls: "ledger-todo-note tl-todo-note", text: item.note });
     if (Array.isArray(item.images) && item.images.length) this.renderItemThumbs(main, item.images);
     const editButton = row.createEl("button", {
-      cls: "ledger-todo-edit",
+      cls: "ledger-todo-edit tl-todo-edit",
       text: "⋯",
       attr: { type: "button", "aria-label": "编辑待买", title: "编辑" },
     });
@@ -2570,18 +2939,12 @@ class LedgerView extends ItemView {
   setMonth(month) {
     if (!/^\d{4}-\d{2}$/.test(month)) return;
     this.month = month;
-    if (!this.entryForm) return;
-    const currentDate = this.entryForm.getDate();
-    if (!currentDate || monthOf(currentDate) !== month) {
-      this.entryForm.setDate(month === currentMonth() ? todayStr() : `${month}-01`);
-    }
     this.refresh();
   }
 
   async handleAdd(values) {
     await this.plugin.store.add(values);
     this.month = monthOf(values.date);
-    this.entryForm.resetEntry();
     this.refresh();
     new Notice(`已记${values.type === "income" ? "收入" : "支出"} ${formatMoney(values.amount, this.plugin.settings.currency)}`);
   }
@@ -2700,7 +3063,7 @@ class LedgerSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
-    containerEl.createEl("h2", { text: "记账本设置" });
+    containerEl.createEl("h2", { text: "潮线记账设置" });
     containerEl.createEl("p", {
       cls: "setting-item-description",
       text: `当前账本：${this.plugin.store.filePath}（${this.plugin.store.transactions.length} 笔）；待买：${this.plugin.todoStore.filePath}（${this.plugin.todoStore.items.length} 条）；图片：${normalizePath(`${this.plugin.settings.folder}/附件`)}。数据保存在库内，随库同步。`,
@@ -2742,6 +3105,20 @@ class LedgerSettingTab extends PluginSettingTab {
           this.plugin.settings.monthlyBudget = Number.isFinite(value) && value > 0 ? value : 0;
           await this.plugin.saveSettings();
           text.setValue(String(this.plugin.settings.monthlyBudget));
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("过场动效")
+      .setDesc("完整：纸面滑动 + 罗盘转动 + 海面动态与描线；简洁：保留纸面滑动与罗盘；关闭：直接切换。")
+      .addDropdown((dropdown) => {
+        dropdown.addOption("full", "完整");
+        dropdown.addOption("brief", "简洁");
+        dropdown.addOption("off", "关闭");
+        dropdown.setValue(normalizeMotion(this.plugin.settings.motion));
+        dropdown.onChange(async (value) => {
+          this.plugin.settings.motion = normalizeMotion(value);
+          await this.plugin.saveSettings();
         });
       });
 
@@ -2859,13 +3236,12 @@ class LedgerPlugin extends Plugin {
 
     this.registerView(VIEW_TYPE, (leaf) => new LedgerView(leaf, this));
 
-    this.addRibbonIcon("wallet", "打开记账本", () => this.activateView());
-    this.addRibbonIcon("shopping-cart", "打开待买清单", () => this.activateView("todo"));
+    this.addRibbonIcon("waves", "打开潮线记账", () => this.activateView());
 
     this.addCommand({
       id: "open-ledger",
-      name: "打开记账本",
-      callback: () => this.activateView(),
+      name: "打开潮线记账",
+      callback: () => this.activateView("ledger"),
     });
     this.addCommand({
       id: "open-todo",
@@ -2969,6 +3345,7 @@ class LedgerPlugin extends Plugin {
     merged.currency = normalizeCurrency(merged.currency);
     merged.monthlyBudget = Math.max(0, Number(merged.monthlyBudget) || 0);
     merged.showStatusBar = merged.showStatusBar !== false;
+    merged.motion = normalizeMotion(merged.motion);
     merged.autoReadExif = merged.autoReadExif !== false;
     merged.autoGeocode = merged.autoGeocode !== false;
     merged.expenseCategories = normalizeCategories(merged.expenseCategories, DEFAULT_SETTINGS.expenseCategories);
@@ -2982,6 +3359,7 @@ class LedgerPlugin extends Plugin {
     this.settings.currency = normalizeCurrency(this.settings.currency);
     this.settings.monthlyBudget = Math.max(0, Number(this.settings.monthlyBudget) || 0);
     this.settings.showStatusBar = this.settings.showStatusBar !== false;
+    this.settings.motion = normalizeMotion(this.settings.motion);
     this.settings.autoReadExif = this.settings.autoReadExif !== false;
     this.settings.autoGeocode = this.settings.autoGeocode !== false;
     this.settings.expenseCategories = normalizeCategories(this.settings.expenseCategories, DEFAULT_SETTINGS.expenseCategories);
@@ -2991,18 +3369,35 @@ class LedgerPlugin extends Plugin {
     this.scheduleRefresh();
   }
 
-  async activateView(mode) {
+  async activateView(page) {
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE);
-    let leaf = leaves.length ? leaves[0] : null;
+    const rootSplit = this.app.workspace.rootSplit;
+    const inMainArea = (leaf) => {
+      try {
+        return !rootSplit || !leaf || typeof leaf.getRoot !== "function" || leaf.getRoot() === rootSplit;
+      } catch (error) {
+        return true;
+      }
+    };
+    let leaf = leaves.find((item) => inMainArea(item)) || null;
     if (!leaf) {
-      leaf = this.app.workspace.getRightLeaf(false);
-      if (!leaf) leaf = this.app.workspace.getLeaf(true);
+      leaf = this.app.workspace.getLeaf(true);
+      if (!leaf) leaf = this.app.workspace.getLeaf(false);
       await leaf.setViewState({ type: VIEW_TYPE, active: true });
+      for (const old of leaves) {
+        if (old !== leaf && !inMainArea(old)) {
+          try {
+            old.detach();
+          } catch (error) {
+            /* ignore */
+          }
+        }
+      }
     }
     this.app.workspace.revealLeaf(leaf);
     const view = leaf.view;
-    if (view && typeof view.setMode === "function" && (mode === "ledger" || mode === "todo")) {
-      view.setMode(mode);
+    if (view && typeof view.setPage === "function" && TL_PAGE_ORDER.includes(page)) {
+      view.setPage(page);
     }
   }
 
@@ -3235,6 +3630,9 @@ LedgerPlugin.__internals = {
   todayStr,
   currentMonth,
   monthOf,
+  isoWeekNumber,
+  dateLine,
+  normalizeMotion,
   monthLabel,
   dayLabel,
   weekdayLabel,
