@@ -3370,6 +3370,7 @@ class LedgerPlugin extends Plugin {
   }
 
   async activateView(page) {
+    if (typeof this.openLedgerPage === "function") return this.openLedgerPage(page);
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE);
     const rootSplit = this.app.workspace.rootSplit;
     const inMainArea = (leaf) => {

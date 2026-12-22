@@ -3292,6 +3292,7 @@ var require_legacy = __commonJS({
         this.scheduleRefresh();
       }
       async activateView(page2) {
+        if (typeof this.openLedgerPage === "function") return this.openLedgerPage(page2);
         const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE2);
         const rootSplit = this.app.workspace.rootSplit;
         const inMainArea = (leaf2) => {
@@ -4072,6 +4073,14 @@ function iconParts(type) {
       line([[6, 2], [6, 18]]);
       line([[9, 7], [14, 7]]);
       line([[9, 11], [14, 11]]);
+      break;
+    case "ledger":
+      line([[3, 5], [10, 7], [17, 5], [17, 17], [10, 19], [3, 17], [3, 5]]);
+      line([[10, 7], [10, 19]]);
+      line([[6, 9], [9, 10]]);
+      line([[6, 12], [9, 13]]);
+      line([[11, 10], [14, 9]]);
+      line([[11, 13], [14, 12]]);
       break;
     case "lead":
       line([[10, 1], [10, 12]]);
@@ -10739,9 +10748,9 @@ function createAI({ core, r12Art, view }) {
 }
 
 // src/frame.ts
-var NAV = [["thought", "\u601D\u7D22", "star"], ["ai", "\u6307\u5F15", "flag"], ["today", "\u4ECA\u65E5", "sunrise"], ["tasks", "\u4EFB\u52A1", "box"], ["projects", "\u9879\u76EE", "route"], ["review", "\u590D\u76D8", "book"], ["library", "\u77E5\u8BC6\u5E93", "lead"], ["brain", "\u5927\u8111", "nodes"]];
-var ANGLE = { thought: 0, ai: 45, today: 90, tasks: 108, projects: 126, review: 144, library: 162, brain: 180 };
-var READY = /* @__PURE__ */ new Set(["thought", "ai", "today", "tasks", "projects", "review", "library", "brain"]);
+var NAV = [["thought", "\u601D\u7D22", "star"], ["ai", "\u6307\u5F15", "flag"], ["today", "\u4ECA\u65E5", "sunrise"], ["tasks", "\u4EFB\u52A1", "box"], ["projects", "\u9879\u76EE", "route"], ["review", "\u590D\u76D8", "book"], ["library", "\u77E5\u8BC6\u5E93", "lead"], ["brain", "\u5927\u8111", "nodes"], ["ledger", "\u8BB0\u8D26", "ledger"]];
+var ANGLE = { thought: 0, ai: 45, today: 90, tasks: 108, projects: 126, review: 144, library: 162, brain: 180, ledger: 198 };
+var READY = /* @__PURE__ */ new Set(["thought", "ai", "today", "tasks", "projects", "review", "library", "brain", "ledger"]);
 var MONTH2 = ["\u4E00\u6708", "\u4E8C\u6708", "\u4E09\u6708", "\u56DB\u6708", "\u4E94\u6708", "\u516D\u6708", "\u4E03\u6708", "\u516B\u6708", "\u4E5D\u6708", "\u5341\u6708", "\u5341\u4E00\u6708", "\u5341\u4E8C\u6708"];
 var WEEKDAY = ["\u661F\u671F\u65E5", "\u661F\u671F\u4E00", "\u661F\u671F\u4E8C", "\u661F\u671F\u4E09", "\u661F\u671F\u56DB", "\u661F\u671F\u4E94", "\u661F\u671F\u516D"];
 function isoWeek2(date2) {
@@ -10799,6 +10808,7 @@ function frameNodes(hand) {
       thoughtShell(),
       aiShell(),
       h("section", { id: "placeholder", class: "page", hidden: true }, h("p", { class: "compass-placeholder" })),
+      h("section", { id: "ledger", class: "page ledger-page", "aria-label": "\u8BB0\u8D26", hidden: true }),
       h("div", { id: "help", class: "help", hidden: true })
     ),
     searchShell(),
@@ -17123,7 +17133,7 @@ function filterOut(d, f) {
 // src/pages/lower.ts
 HOST.dropTasks = dropTasks;
 var LOWER = ["tasks", "projects", "review", "library", "brain"];
-var PAGES = ["thought", "ai", ...LOWER];
+var PAGES = ["thought", "ai", "ledger", ...LOWER];
 function createLower(view) {
   const plugin = view.plugin;
   const drawn2 = {};
@@ -17132,6 +17142,92 @@ function createLower(view) {
   let revision = 0, writing = null, closed4 = false, syncTimer = 0, syncTries = 0, deferred = false;
   const hold = /* @__PURE__ */ new Set();
   const persist = createPersist(plugin.writer);
+  const LEDGER_PAGES = ["ledger", "todo", "report"];
+  const LEDGER_LABELS = { ledger: "\u8BB0\u8D26", todo: "\u5F85\u4E70", report: "\u6708\u62A5" };
+  let ledgerView = null;
+  let ledgerBar = null;
+  function updateLedgerBar() {
+    if (!ledgerBar || !ledgerView) return;
+    for (const button of Array.from(ledgerBar.querySelectorAll(".tl-embedtab"))) {
+      const active = button.dataset.page === ledgerView.page;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-current", active ? "page" : "false");
+    }
+  }
+  function ensureLedger() {
+    if (ledgerView) return ledgerView;
+    const host = view.root.querySelector("#ledger");
+    const sub = plugin.ledger;
+    if (!host || !sub) return null;
+    const LedgerView = sub.constructor?.__internals?.LedgerView;
+    if (!LedgerView) return null;
+    try {
+      const holder = document.createElement("div");
+      const fakeLeaf = { app: plugin.app, containerEl: holder, history: { backHistory: [], forwardHistory: [] } };
+      const lv = new LedgerView(fakeLeaf, sub);
+      const opening = lv.onOpen();
+      if (opening && typeof opening.catch === "function") opening.catch((error) => console.error("[\u6F6E\u7EBF\u8BB0\u8D26] \u5185\u5D4C\u8BB0\u8D26\u52A0\u8F7D\u5931\u8D25", error));
+      const content = lv.contentEl;
+      content.classList.add("tl-embedded");
+      const main = content.querySelector(".tl-main");
+      if (main) {
+        const bar = document.createElement("div");
+        bar.className = "tl-embedbar";
+        const tabs = document.createElement("div");
+        tabs.className = "tl-embedtabs";
+        for (const page2 of LEDGER_PAGES) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "tl-embedtab";
+          button.dataset.page = page2;
+          button.textContent = LEDGER_LABELS[page2];
+          button.addEventListener("click", () => lv.setPage(page2));
+          tabs.appendChild(button);
+        }
+        const add2 = document.createElement("button");
+        add2.type = "button";
+        add2.className = "tl-embedadd";
+        add2.setAttribute("aria-label", "\u8BB0\u4E00\u7B14");
+        add2.textContent = "\u8BB0\u4E00\u7B14";
+        add2.addEventListener("click", () => lv.openQuickAdd());
+        bar.append(tabs, add2);
+        main.prepend(bar);
+        ledgerBar = bar;
+      }
+      host.appendChild(content);
+      const originalSetPage = lv.setPage.bind(lv);
+      lv.setPage = function(page2, options2) {
+        const result = originalSetPage(page2, options2);
+        updateLedgerBar();
+        return result;
+      };
+      updateLedgerBar();
+      if (sub.extraViews) sub.extraViews.add(lv);
+      const cleanup = () => {
+        try {
+          sub.extraViews?.delete(lv);
+        } catch {
+        }
+        try {
+          lv.onClose?.();
+        } catch {
+        }
+        try {
+          lv.unload?.();
+        } catch {
+        }
+      };
+      try {
+        view.register?.(cleanup);
+      } catch {
+      }
+      ledgerView = lv;
+      return lv;
+    } catch (error) {
+      console.error("[\u6F6E\u7EBF\u8BB0\u8D26] \u5185\u5D4C\u8BB0\u8D26\u52A0\u8F7D\u5931\u8D25", error);
+      return null;
+    }
+  }
   const stale = () => !!d && version !== plugin.index.version;
   const holding = () => !!(view.composing || view.taskPlus?.holdRender?.() || view.projectPlus?.holdRender?.() || view.todayEffortHold?.());
   function rebuild() {
@@ -17326,6 +17422,7 @@ function createLower(view) {
         if (el) el.hidden = id !== page2;
       }
       view.root.querySelector("#sky").hidden = page2 !== "thought";
+      view.root.toggleAttribute("data-ledger-page", page2 === "ledger");
       const R2 = view.root, dataLayout = [plugin.index.version, m2.clock.date, m2.clock.time, R2.dataset.theme, R2.dataset.fontScale];
       const sizeKey = width + "x" + height;
       const signature = () => {
@@ -17340,6 +17437,12 @@ function createLower(view) {
         drawnSize[page2] = sizeKey;
         return false;
       }
+      if (page2 === "ledger") {
+        ensureLedger();
+        drawn2[page2] = sig2;
+        drawnSize[page2] = sizeKey;
+        return false;
+      }
       p2.sync();
       if (page2 === "thought") thought.render();
       if (page2 === "ai") ai.render();
@@ -17351,6 +17454,10 @@ function createLower(view) {
     /** 改尺寸过渡中：仅更新当前页的坐标与布局，不重建 DOM */
     resize(page2, width, height, exact = false) {
       if (!d || d.ui.page !== page2 || !drawn2[page2]) return false;
+      if (page2 === "ledger") {
+        drawnSize[page2] = width + "x" + height;
+        return true;
+      }
       if (page2 === "thought") thought?.resize();
       else if (LOWER.includes(page2)) p2?.resize(width, height, exact);
       drawnSize[page2] = width + "x" + height;
@@ -17371,6 +17478,7 @@ function createLower(view) {
     },
     // 当前页的风景：描述（draw/scene.ts）
     scenery(box2) {
+      if (d.ui.page === "ledger") return [];
       return parts(d.ui.page === "thought" && thought ? thought.scenery(box2) : null, d.ui.page === "ai" && ai ? ai.scenery(box2) : null, p2 ? p2.scenery(box2) : null);
     },
     fit() {
@@ -17406,8 +17514,13 @@ function createLower(view) {
       } catch {
       }
     },
+    setLedgerPage(page2) {
+      const lv = ensureLedger();
+      if (lv) lv.setPage(page2 === "todo" || page2 === "report" ? page2 : "ledger");
+    },
     hide() {
       view.root.removeAttribute("data-goal-paper");
+      view.root.removeAttribute("data-ledger-page");
       for (const id of PAGES) {
         const el = view.root.querySelector("#" + id);
         if (el) el.hidden = true;
@@ -26907,7 +27020,6 @@ var CompassPlugin = class extends import_obsidian7.Plugin {
 var import_legacy = __toESM(require_legacy(), 1);
 var import_obsidian8 = require("obsidian");
 var LEDGER_VIEW = "ledger-book-view";
-var LEDGER_ICON = '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5c2.7-.7 5.3-.3 8.5 1.5 3.2-1.8 5.8-2.2 8.5-1.5v12c-2.7-.6-5.3-.2-8.5 1.6-3.2-1.8-5.8-2.2-8.5-1.6z"/><path d="M12 7v12"/><path d="M6 9.5c1.6-.2 2.8 0 4 .7M6 13c1.6-.2 2.8 0 4 .7M14 10.2c1.2-.7 2.4-.9 4-.7M14 13.7c1.2-.7 2.4-.9 4-.7"/></svg>';
 var CombinedPlugin = class extends CompassPlugin {
   async onload() {
     const dir = this.manifest.dir;
@@ -26932,15 +27044,28 @@ var CombinedPlugin = class extends CompassPlugin {
     }
     await super.onload();
     try {
-      const ledgerManifest = {
+      const ledger = new import_legacy.default(this.app, {
         ...this.manifest,
         id: `${this.manifest.id}-ledger`,
         name: "\u8BB0\u8D26",
         dir: ledgerDir,
         description: "\u6F6E\u7EBF\u8BB0\u8D26\uFF1A\u8BB0\u8D26 / \u5F85\u4E70 / \u6708\u62A5"
-      };
-      const ledger = new import_legacy.default(this.app, ledgerManifest);
+      });
       this.ledger = ledger;
+      ledger.addRibbonIcon = () => void 0;
+      ledger.openLedgerPage = (page2) => this.openLedgerWorkbench(page2);
+      ledger.extraViews = /* @__PURE__ */ new Set();
+      const originalRefreshAll = ledger.refreshAll.bind(ledger);
+      ledger.refreshAll = function() {
+        originalRefreshAll();
+        for (const view of ledger.extraViews) {
+          try {
+            view.refresh?.();
+          } catch (error) {
+            console.error("[\u6F6E\u7EBF\u8BB0\u8D26] \u5237\u65B0\u5185\u5D4C\u8BB0\u8D26\u5931\u8D25", error);
+          }
+        }
+      };
       await ledger.onload();
       this.register(() => {
         try {
@@ -26949,43 +27074,40 @@ var CombinedPlugin = class extends CompassPlugin {
           console.warn("[\u6F6E\u7EBF\u8BB0\u8D26] \u5378\u8F7D\u8BB0\u8D26\u6A21\u5757\u5931\u8D25", error);
         }
       });
-      const inject = () => {
+      this.app.workspace.onLayoutReady(() => {
         try {
-          for (const leaf of this.app.workspace.getLeavesOfType("tideline")) {
-            const root = leaf.view?.root || leaf.view?.containerEl?.querySelector?.(".compass-root");
-            if (!root) continue;
-            const modules = root.querySelector("#modules");
-            if (!modules || modules.querySelector("[data-ledger-entry]")) continue;
-            const button = document.createElement("button");
-            button.className = "module";
-            button.dataset.ledgerEntry = "1";
-            button.setAttribute("aria-label", "\u8BB0\u8D26");
-            button.innerHTML = `${LEDGER_ICON}<span>\u8BB0\u8D26</span>`;
-            button.addEventListener("click", (event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              void ledger.activateView();
-            });
-            modules.appendChild(button);
+          if (this.app.workspace.getLeavesOfType("tideline").length) {
+            for (const leaf of this.app.workspace.getLeavesOfType(LEDGER_VIEW)) leaf.detach();
           }
         } catch (error) {
-          console.warn("[\u6F6E\u7EBF\u8BB0\u8D26] \u6CE8\u5165\u8BB0\u8D26\u5165\u53E3\u5931\u8D25", error);
+          console.warn("[\u6F6E\u7EBF\u8BB0\u8D26] \u6536\u62E2\u65E7\u8BB0\u8D26\u6807\u7B7E\u9875\u5931\u8D25", error);
         }
-      };
-      this.registerEvent(this.app.workspace.on("layout-change", inject));
-      this.registerEvent(this.app.workspace.on("active-leaf-change", inject));
-      this.app.workspace.onLayoutReady(() => {
-        inject();
-        window.setTimeout(inject, 800);
       });
     } catch (error) {
       console.error("[\u6F6E\u7EBF\u8BB0\u8D26] \u8BB0\u8D26\u6A21\u5757\u521D\u59CB\u5316\u5931\u8D25", error);
       new import_obsidian8.Notice(`\u8BB0\u8D26\u6A21\u5757\u52A0\u8F7D\u5931\u8D25\uFF1A${error?.message || error}`);
     }
   }
+  /** 打开潮线工作台并停在记账页的指定子页（记账 / 待买 / 月报）。 */
+  async openLedgerWorkbench(page2) {
+    const target = page2 === "todo" || page2 === "report" ? page2 : "ledger";
+    await this.activate();
+    let leaf = null;
+    for (let index = 0; index < 40; index += 1) {
+      leaf = this.app.workspace.getLeavesOfType("tideline")[0];
+      if (leaf?.view?.go) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    if (!leaf) return;
+    this.app.workspace.setActiveLeaf(leaf, { focus: true });
+    leaf.view.go("ledger");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    leaf.view.lower?.setLedgerPage?.(target);
+  }
   onunload() {
     try {
       this.ledger?.onunload?.();
+      this.ledger?.unload?.();
     } catch (error) {
       console.warn("[\u6F6E\u7EBF\u8BB0\u8D26] \u5378\u8F7D\u8BB0\u8D26\u6A21\u5757\u5931\u8D25", error);
     }

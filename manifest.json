@@ -1,7 +1,7 @@
 {
   "id": "ledger-book",
   "name": "潮线记账",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "minAppVersion": "1.13.0",
   "description": "潮线（Tideline）完整工作台 + 潮线记账：今日、思索、指引、任务、项目、复盘、知识库、大脑，以及记账 / 待买 / 月报。",
   "author": "QianXuan09（潮线 Tideline）",

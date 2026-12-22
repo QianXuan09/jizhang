@@ -5640,3 +5640,78 @@ body.theme-dark .modal:has(.ledger-modal) {
   }
   .compass-root .rail .module .nav-icon { width: 16px; height: 16px; }
 }
+
+/* 记账页：把原来的潮线记账工作台嵌进潮线自己的纸面，只保留三页内容与它自己的海面场景。 */
+.compass-root[data-ledger-page] #scenery { display: none; }
+
+.compass-root #ledger .tl-root.tl-embedded {
+  height: auto;
+  min-height: 0;
+  overflow: visible;
+  background-color: var(--tl-paper);
+}
+
+.compass-root #ledger .tl-root.tl-embedded .tl-rail,
+.compass-root #ledger .tl-root.tl-embedded .tl-head {
+  display: none !important;
+}
+
+.compass-root #ledger .tl-root.tl-embedded .tl-main {
+  height: auto;
+  overflow: visible;
+  padding: 0 0 32px;
+}
+
+.compass-root #ledger .tl-embedbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 4px;
+  padding: 6px 0 8px;
+  background: var(--tl-paper);
+  border-bottom: 1px solid var(--tl-line);
+}
+
+.compass-root #ledger .tl-embedtabs {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.compass-root #ledger .tl-embedtab {
+  margin: 0 !important;
+  padding: 4px 0 !important;
+  color: var(--tl-secondary) !important;
+  background: transparent !important;
+  border: 0 !important;
+  border-bottom: 1px solid transparent !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  font-family: var(--tl-serif);
+  font-size: 15px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.compass-root #ledger .tl-embedtab.is-active {
+  color: var(--tl-ink) !important;
+  border-bottom-color: var(--tl-now) !important;
+}
+
+.compass-root #ledger .tl-embedadd {
+  margin: 0 !important;
+  padding: 5px 14px !important;
+  color: var(--tl-paper) !important;
+  background: var(--tl-ink) !important;
+  border: 0 !important;
+  border-radius: 999px !important;
+  box-shadow: none !important;
+  font-family: var(--tl-sans);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
