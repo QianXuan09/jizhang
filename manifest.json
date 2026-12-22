@@ -1,10 +1,9 @@
 {
   "id": "ledger-book",
   "name": "潮线记账",
-  "version": "2.0.0",
-  "minAppVersion": "1.4.0",
-  "description": "潮线风格的手绘记账工作台：记账 / 待买 / 月报三页，支持时间地点、图片导入与 EXIF 时间位置、月度统计与导出。",
-  "author": "QianXuan09",
-  "authorUrl": "https://github.com/QianXuan09",
+  "version": "3.0.0",
+  "minAppVersion": "1.13.0",
+  "description": "潮线（Tideline）完整工作台 + 潮线记账：今日、思索、指引、任务、项目、复盘、知识库、大脑，以及记账 / 待买 / 月报。",
+  "author": "QianXuan09（潮线 Tideline）",
   "isDesktopOnly": false
 }

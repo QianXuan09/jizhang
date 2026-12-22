@@ -94,7 +94,7 @@ Module._load = function (request, parent, isMain) {
 };
 
 /* ---------------- load plugin ---------------- */
-const LedgerPlugin = require("../main.js");
+const LedgerPlugin = require("../legacy.cjs");
 const I = LedgerPlugin.__internals;
 
 let passed = 0;

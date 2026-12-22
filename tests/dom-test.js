@@ -230,7 +230,7 @@ global.window = {
   clearInterval: (id) => clearInterval(id),
 };
 
-const LedgerPlugin = require("../main.js");
+const LedgerPlugin = require("../legacy.cjs");
 const I = LedgerPlugin.__internals;
 
 let passed = 0;
