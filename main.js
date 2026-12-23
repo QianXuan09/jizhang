@@ -25756,7 +25756,11 @@ var CompassView = class _CompassView extends import_obsidian3.ItemView {
     this.page = page2;
     this.ui.detail = null;
     this.ui.chooseFocus = false;
-    this.root.querySelector("#sheet").scrollTop = 0;
+    {
+      const sheet = this.root.querySelector("#sheet");
+      sheet.scrollTop = 0;
+      sheet.scrollLeft = 0;
+    }
     this.navigating = true;
     try {
       this.render(true);
@@ -25778,7 +25782,9 @@ var CompassView = class _CompassView extends import_obsidian3.ItemView {
   sheetBox() {
     const sheet = this.root.querySelector("#sheet"), r = sheet.getBoundingClientRect(), cs = getComputedStyle(sheet);
     if (cs.overflowY !== "auto") return { ...r.toJSON(), scroll: false };
-    const w2 = sheet.clientWidth - (parseFloat(cs.paddingRight) || 0), top = r.top - sheet.scrollTop, page2 = this.today.el, h2 = page2.offsetTop + page2.offsetHeight;
+    let w2 = sheet.clientWidth - (parseFloat(cs.paddingRight) || 0);
+    if (this.root.clientWidth < 561 && ["tasks", "projects", "review", "library", "brain", "ai"].includes(this.page) && w2 < 680) w2 = 680;
+    const top = r.top - sheet.scrollTop, page2 = this.today.el, h2 = page2.offsetTop + page2.offsetHeight;
     return { x: r.left, y: top, left: r.left, top, width: w2, height: h2, right: r.left + w2, bottom: top + h2, scroll: true };
   }
   // 手绘框：按钮（.outline）与面板（.hand-panel / .hand-pill），尺寸没变就不重画

@@ -5715,3 +5715,71 @@ body.theme-dark .modal:has(.ledger-modal) {
   line-height: 1.4;
   cursor: pointer;
 }
+
+/* 竖屏手机：顶部收成「日期数字 + 时间 + 记录 + 罗盘」，纸面左缘贴近侧栏，把宽度让给内容。 */
+@container compass (max-width: 560px) {
+  .compass-root .rail { top: 18px; bottom: 18px; }
+  .compass-root .page-head { left: 76px; right: 8px; top: 20px; min-height: 56px; height: 56px; }
+  .compass-root .date-block { gap: 10px; }
+  .compass-root .day { font-size: 42px; letter-spacing: -2px; }
+  .compass-root .date-copy { max-width: none !important; padding-left: 10px; white-space: nowrap; font-size: 11px; }
+  .compass-root #date-label { display: none; }
+  .compass-root .head-actions { gap: 8px; }
+  .compass-root .page-head .quill-button.hand-panel { height: 38px; padding: 0 12px 0 8px; gap: 6px; }
+  .compass-root .page-head .quill-button > #capture-quill { width: 22px; height: 26px; }
+  .compass-root .page-head .quill-button > #capture-quill svg { width: 22px !important; height: 26px !important; }
+  .compass-root .compass { width: 42px; height: 42px; }
+  .compass-root .sheet { top: 96px; left: 76px; right: 0; padding-right: 10px; }
+  .compass-root .feedback { left: 76px; }
+  .compass-root .capture { right: 10px; max-width: calc(100% - 88px); }
+  .compass-root .today { padding-top: 12px; }
+}
+
+/* 竖屏手机上的原版工作页：保留 680px 的桌面版式，纸面横向滑动；今日 / 思索 / 记账仍走窄屏。 */
+@container compass (max-width: 560px) {
+  .compass-root .sheet { overflow-x: auto; }
+  .compass-root :is(#tasks, #projects, #review, #library, #brain, #ai) { min-width: 680px; }
+}
+
+/* 竖屏手机上：设置纸仍按桌面版式横向滑动；页指引只留对话区，避免先看到半屏桅杆。 */
+@container compass (max-width: 560px) {
+  .compass-root .settings-view { min-width: 680px; }
+  .compass-root #ai .mast-scene { display: none; }
+}
+
+/* 竖屏手机上这些页面沿用 680px 工作版式：在顶部轻轻提示可以左右滑动。 */
+@container compass (max-width: 560px) {
+  .compass-root:has(#sheet > :is(#tasks, #projects, #review, #library, #brain, #ai):not([hidden])) .page-head::after,
+  .compass-root:has(.settings-view) .page-head::after {
+    content: "左右滑动";
+    position: absolute;
+    left: 50%;
+    right: auto;
+    bottom: -18px;
+    transform: translateX(-50%);
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--paper);
+    color: var(--secondary);
+    font-size: 10px;
+    letter-spacing: .08em;
+    opacity: .8;
+    pointer-events: none;
+  }
+}
+
+/* 竖屏手机的今日页：下方六块改单列，避免“习惯 / 往年今日”被压成竖排字。 */
+@container compass (max-width: 560px) {
+  .compass-root #today .below {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: repeat(6, auto);
+    column-gap: 0;
+    row-gap: 22px;
+  }
+  .compass-root #today .below [data-today-group="trail"] { grid-area: 1 / 1; }
+  .compass-root #today .below [data-today-group="habits"] { grid-area: 2 / 1; }
+  .compass-root #today .below [data-today-group="past"] { grid-area: 3 / 1; }
+  .compass-root #today .below [data-today-group="questions"] { grid-area: 4 / 1; }
+  .compass-root #today .below [data-today-group="investments"] { grid-area: 5 / 1; }
+  .compass-root #today .below [data-today-group="journal"] { grid-area: 6 / 1; }
+}
