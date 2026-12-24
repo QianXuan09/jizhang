@@ -1,8 +1,8 @@
 {
   "name": "obsidian-tideline-ledger",
-  "version": "3.2.0",
+  "version": "3.4.0",
   "private": true,
-  "description": "潮线（Tideline）完整工作台 + 同页潮线记账，适配竖屏手机",
+  "description": "潮线（Tideline）完整工作台 + 同页潮线记账，支持导入微信/支付宝账单与商户分类记忆",
   "scripts": {
     "test": "node tests/test.js && node tests/dom-test.js"
   },

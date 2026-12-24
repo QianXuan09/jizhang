@@ -328,6 +328,160 @@ function makeExifJpeg() {
     assert.deepStrictEqual(withTime.map((t) => t.id), ["t2", "t1", "t3"]);
   });
 
+  await test("账单日期/收支解析", () => {
+    assert.deepStrictEqual(I.parseBillDateTime("2025-01-02 12:30:45"), { date: "2025-01-02", time: "12:30" });
+    assert.deepStrictEqual(I.parseBillDateTime("2025/1/2 8:05"), { date: "2025-01-02", time: "08:05" });
+    assert.deepStrictEqual(I.parseBillDateTime("2025年1月2日 08:05:06"), { date: "2025-01-02", time: "08:05" });
+    assert.strictEqual(I.parseBillDateTime("2025-02-30"), null);
+    assert.strictEqual(I.parseBillDateTime(""), null);
+    assert.strictEqual(I.normalizeBillDirection("不计收支", "", 10), null);
+    assert.strictEqual(I.normalizeBillDirection("支出", "", 10), "expense");
+    assert.strictEqual(I.normalizeBillDirection("收入", "", 10), "income");
+    assert.strictEqual(I.normalizeBillDirection("", "退款", 10), "income");
+  });
+
+  await test("微信支付 CSV 账单解析", async () => {
+    const csv = [
+      "微信支付账单明细",
+      "微信昵称：[测试]",
+      "起始时间：[2025-01-01 00:00:00] 终止时间：[2025-01-31 23:59:59]",
+      "交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注",
+      "2025-01-02 12:30:45,商户消费,美团平台商户,外卖订单,支出,¥25.50,零钱,支付成功,1001,M1,",
+      "2025-01-02 09:00:00,转账,张三,转账,支出,100.00,零钱,支付成功,1002,M2,",
+      "2025-01-03 10:00:00,红包,李四,红包,收入,50.00,零钱,已收款,1003,M3,",
+      "2025-01-04 10:00:00,零钱提现,微信零钱,提现,不计收支,200.00,零钱,支付成功,1004,M4,",
+      "2025-01-05 10:00:00,商户消费,关闭商户,商品,支出,30.00,零钱,交易关闭,1005,M5,",
+      "2025-01-02 12:30:45,商户消费,美团平台商户,外卖订单,支出,25.50,零钱,支付成功,1001,M1,",
+      "合计,,,,,255.50,,,,,",
+    ].join("\n");
+    const parsed = await I.parseBillBuffer(new TextEncoder().encode("\uFEFF" + csv), "微信支付账单明细.csv", I.DEFAULT_SETTINGS);
+    assert.strictEqual(parsed.source, "wechat");
+    assert.strictEqual(parsed.transactions.length, 3);
+    assert.strictEqual(parsed.stats.neutral, 1);
+    assert.strictEqual(parsed.stats.closed, 1);
+    assert.strictEqual(parsed.stats.duplicate, 1);
+    const first = parsed.transactions.find((tx) => tx.id === "wx_1001");
+    assert.ok(first);
+    assert.strictEqual(first.type, "expense");
+    assert.strictEqual(first.amount, 25.5);
+    assert.strictEqual(first.category, "餐饮");
+    assert.strictEqual(first.account, "微信");
+    assert.strictEqual(first.note, "美团平台商户 · 外卖订单");
+    const second = parsed.transactions.find((tx) => tx.id === "wx_1002");
+    assert.strictEqual(second.category, "人情");
+    const third = parsed.transactions.find((tx) => tx.id === "wx_1003");
+    assert.strictEqual(third.type, "income");
+    assert.strictEqual(third.amount, 50);
+    assert.strictEqual(third.date, "2025-01-03");
+    assert.strictEqual(third.time, "10:00");
+  });
+
+  await test("支付宝 CSV 账单解析", async () => {
+    const csv = [
+      "支付宝交易记录明细查询",
+      "账号:[test@example.com]",
+      "起始日期:[2025-01-01 00:00:00] 终止日期:[2025-01-31 23:59:59]",
+      "交易号,商家订单号,交易创建时间,付款时间,最近修改时间,交易来源地,类型,交易对方,商品名称,金额（元）,收/支,交易状态,服务费（元）,成功退款（元）,备注,资金状态",
+      "20250101001,ALI1,2025-01-01 08:00:00,2025-01-01 08:00:01,2025-01-01 08:00:01,支付宝,即时到账交易,滴滴出行,快车费用,35.00,支出,交易成功,0.00,0.00,,已支出",
+      "20250102002,ALI2,2025-01-05 09:30:00,2025-01-05 09:30:01,2025-01-05 09:30:01,支付宝,即时到账交易,某某公司,工资,5000.00,收入,交易成功,0.00,0.00,,已收入",
+      "20250103003,ALI3,2025-01-06 12:00:00,2025-01-06 12:00:01,2025-01-06 12:00:01,支付宝,即时到账交易,某咖啡店,\"咖啡, 大杯\",28.00,支出,交易成功,0.00,0.00,,已支出",
+    ].join("\n");
+    const parsed = await I.parseBillBuffer(new TextEncoder().encode(csv), "支付宝交易记录.csv", I.DEFAULT_SETTINGS);
+    assert.strictEqual(parsed.source, "alipay");
+    assert.strictEqual(parsed.transactions.length, 3);
+    const ride = parsed.transactions.find((tx) => tx.id === "ali_20250101001");
+    assert.strictEqual(ride.category, "交通");
+    assert.strictEqual(ride.account, "支付宝");
+    const salary = parsed.transactions.find((tx) => tx.id === "ali_20250102002");
+    assert.strictEqual(salary.type, "income");
+    assert.strictEqual(salary.category, "工资");
+    assert.strictEqual(salary.amount, 5000);
+    const coffee = parsed.transactions.find((tx) => tx.id === "ali_20250103003");
+    assert.strictEqual(coffee.category, "餐饮");
+    assert.ok(coffee.note.includes("咖啡, 大杯"));
+  });
+
+  await test("可选导入退款", async () => {
+    const csv = [
+      "支付宝交易记录明细查询",
+      "交易时间,交易分类,交易对方,商品说明,收/支,金额,交易状态,交易订单号",
+      "2025-01-01 10:00:00,交通出行,滴滴出行,快车,支出,35.00,交易成功,5001",
+      "2025-01-02 10:00:00,交通出行,滴滴出行,退款,不计收支,8.00,退款成功,5002",
+      "2025-01-03 10:00:00,投资理财,天弘基金,余额宝转入,不计收支,100.00,交易成功,5003",
+    ].join("\n");
+    const bytes = new TextEncoder().encode(csv);
+    const normal = await I.parseBillBuffer(bytes, "支付宝交易记录.csv", I.DEFAULT_SETTINGS);
+    assert.strictEqual(normal.transactions.length, 1);
+    assert.strictEqual(normal.stats.neutral, 2);
+    assert.strictEqual(normal.stats.refund, 1);
+    const withRefunds = await I.parseBillBuffer(bytes, "支付宝交易记录.csv", I.DEFAULT_SETTINGS, { includeRefunds: true });
+    assert.strictEqual(withRefunds.transactions.length, 2);
+    assert.strictEqual(withRefunds.stats.neutral, 1);
+    assert.strictEqual(withRefunds.stats.refund, 1);
+    const refund = withRefunds.transactions.find((tx) => tx.id === "ali_5002");
+    assert.ok(refund);
+    assert.strictEqual(refund.type, "income");
+    assert.strictEqual(refund.category, "退款");
+    assert.strictEqual(refund.amount, 8);
+  });
+
+  await test("商户分类记忆：同步旧记录并应用到后续账单", async () => {
+    const vault = makeVault();
+    const settings = Object.assign({}, I.DEFAULT_SETTINGS, {
+      expenseCategories: I.DEFAULT_SETTINGS.expenseCategories.concat("食堂"),
+      merchantRules: { expense: {}, income: {} },
+    });
+    const plugin = { app: { vault }, settings, scheduleRefresh() {} };
+    plugin.store = new I.LedgerStore(plugin);
+    await plugin.store.load();
+    await plugin.store.add({ type: "expense", amount: 15, category: "餐饮", account: "微信", date: "2025-01-01", time: "12:00", note: "食堂 · 午饭" });
+    await plugin.store.add({ type: "expense", amount: 18, category: "餐饮", account: "微信", date: "2025-01-02", time: "12:00", note: "食堂 · 晚饭" });
+    await plugin.store.add({ type: "expense", amount: 20, category: "购物", account: "微信", date: "2025-01-03", time: "12:00", note: "超市 · 牛奶" });
+    const changed = await plugin.store.updateMerchantCategory("expense", "食堂", "食堂");
+    assert.strictEqual(changed, 2);
+    assert.ok(plugin.store.transactions.filter((tx) => tx.note.startsWith("食堂")).every((tx) => tx.category === "食堂"));
+    assert.strictEqual(plugin.store.transactions.find((tx) => tx.note.startsWith("超市")).category, "购物");
+    plugin.settings.merchantRules = { expense: { [I.normalizeMerchantName("食堂")]: "食堂" }, income: {} };
+    const csv = [
+      "支付宝交易记录明细查询",
+      "交易时间,交易分类,交易对方,商品说明,收/支,金额,交易状态,交易订单号",
+      "2025-02-01 12:00:00,餐饮美食,食堂,午饭,支出,16.00,交易成功,6001",
+    ].join("\n");
+    const parsed = await I.parseBillBuffer(new TextEncoder().encode(csv), "支付宝交易记录.csv", plugin.settings);
+    assert.strictEqual(parsed.transactions.length, 1);
+    assert.strictEqual(parsed.transactions[0].category, "食堂");
+  });
+
+  await test("LedgerStore.addMany 保留账单 ID 并跳过已存在", async () => {
+    const vault = makeVault();
+    const plugin = {
+      app: { vault },
+      settings: Object.assign({}, I.DEFAULT_SETTINGS),
+      scheduleRefresh() {},
+    };
+    plugin.store = new I.LedgerStore(plugin);
+    await plugin.store.load();
+    const base = {
+      type: "expense",
+      amount: 10,
+      category: "餐饮",
+      account: "微信",
+      date: "2025-01-02",
+      time: "10:00",
+      note: "测试",
+    };
+    const first = await plugin.store.addMany([{ ...base, id: "wx_1" }, { ...base, id: "wx_2" }]);
+    assert.strictEqual(first.added.length, 2);
+    assert.strictEqual(plugin.store.transactions[0].id, "wx_1");
+    const second = await plugin.store.addMany([{ ...base, id: "wx_1" }, { ...base, id: "wx_3" }]);
+    assert.strictEqual(second.added.length, 1);
+    assert.strictEqual(second.duplicates.length, 1);
+    assert.strictEqual(plugin.store.transactions.length, 3);
+    const reloaded = new I.LedgerStore(plugin);
+    await reloaded.load();
+    assert.deepStrictEqual(reloaded.transactions.map((tx) => tx.id), ["wx_1", "wx_2", "wx_3"]);
+  });
+
   await test("parseTransactions / mergeTransactions", () => {
     const raw = JSON.stringify({ transactions: [{ type: "expense", amount: 5, date: "2026-12-01", category: "餐饮" }] });
     const list = I.parseTransactions(raw);

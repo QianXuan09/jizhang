@@ -1,9 +1,9 @@
 {
   "id": "ledger-book",
   "name": "潮线记账",
-  "version": "3.2.0",
+  "version": "3.4.0",
   "minAppVersion": "1.13.0",
-  "description": "潮线（Tideline）完整工作台 + 潮线记账：今日、思索、指引、任务、项目、复盘、知识库、大脑，以及记账 / 待买 / 月报。",
+  "description": "潮线（Tideline）完整工作台 + 潮线记账：今日、思索、指引、任务、项目、复盘、知识库、大脑，以及记账 / 待买 / 月报；支持导入微信、支付宝账单和商户分类记忆。",
   "author": "QianXuan09（潮线 Tideline）",
   "isDesktopOnly": false
 }

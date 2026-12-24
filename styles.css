@@ -5628,6 +5628,287 @@ body.theme-dark .modal:has(.ledger-modal) {
   }
 }
 
+/* ---------------- 账单导入 ---------------- */
+
+.tl-page-actions {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.tl-import-page {
+  margin: 0;
+  padding: 0 0 2px;
+  color: var(--tl-secondary);
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--tl-line);
+  border-radius: 0;
+  box-shadow: none;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tl-import-page:hover {
+  color: var(--tl-ink);
+  border-bottom-color: var(--tl-ink);
+}
+
+.tl-embedded .tl-import-page {
+  display: none;
+}
+
+.ledger-import-help {
+  margin: 0 0 4px;
+  color: var(--tl-secondary);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.ledger-import-file {
+  margin: 10px 0 0;
+}
+
+.ledger-import-input {
+  max-width: 100%;
+  color: var(--tl-secondary);
+  font-size: 12px;
+}
+
+.ledger-import-summary {
+  min-height: 22px;
+  margin-top: 12px;
+  color: var(--tl-secondary);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.ledger-import-summary-main {
+  color: var(--tl-secondary);
+}
+
+.ledger-import-summary-main b {
+  color: var(--tl-ink);
+  font-weight: 600;
+}
+
+.ledger-import-summary-sub {
+  margin-top: 2px;
+  color: var(--tl-muted);
+  font-size: 11px;
+}
+
+.ledger-import-hint {
+  margin-top: 6px;
+  color: var(--tl-muted);
+  font-size: 11px;
+}
+
+.ledger-import-preview {
+  max-height: 270px;
+  margin-top: 12px;
+  overflow: auto;
+  border-top: 1px solid var(--tl-line);
+}
+
+.ledger-import-preview-head {
+  padding: 8px 0 4px;
+  color: var(--tl-muted);
+  font-size: 11px;
+}
+
+.ledger-import-row {
+  padding: 7px 0;
+  border-bottom: 1px dotted var(--tl-line);
+}
+
+.ledger-import-row-main {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ledger-import-row-date {
+  flex: 0 0 auto;
+  color: var(--tl-muted);
+  font-family: var(--tl-mono);
+  font-size: 10px;
+}
+
+.ledger-import-row-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--tl-ink);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ledger-import-row-amount {
+  flex: 0 0 auto;
+  color: var(--tl-ink);
+  font-family: var(--tl-mono);
+  font-size: 12px;
+}
+
+.ledger-import-row-amount.is-income {
+  color: var(--tl-now);
+}
+
+.ledger-import-row-sub {
+  margin-top: 1px;
+  color: var(--tl-muted);
+  font-size: 11px;
+}
+
+.ledger-import-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.ledger-import-actions button {
+  min-width: 78px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 1px;
+  box-shadow: none;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.ledger-import-cancel {
+  color: var(--tl-ink) !important;
+  background: transparent !important;
+  border: 1px solid var(--tl-line) !important;
+}
+
+.ledger-import-cancel:hover {
+  border-color: var(--tl-ink) !important;
+}
+
+.ledger-import-confirm {
+  color: var(--tl-paper) !important;
+  background: var(--tl-ink) !important;
+  border: 1px solid var(--tl-ink) !important;
+}
+
+.ledger-import-confirm:hover {
+  color: var(--tl-ink) !important;
+  background: transparent !important;
+}
+
+.ledger-import-confirm:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* 退款选项、商户分类记忆 */
+.ledger-import-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  color: var(--tl-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.ledger-import-option input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: auto;
+  margin: 2px 0 0;
+}
+
+.ledger-merchant-rule-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--tl-line);
+  color: var(--tl-secondary);
+  font-size: 12px;
+}
+
+.ledger-merchant-rule-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ledger-merchant-rule-button {
+  flex: 0 0 auto;
+  margin: 0 !important;
+  padding: 4px 10px !important;
+  color: var(--tl-ink) !important;
+  background: transparent !important;
+  border: 1px solid var(--tl-line) !important;
+  border-radius: 999px !important;
+  box-shadow: none !important;
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.ledger-merchant-rule-button:hover {
+  border-color: var(--tl-ink) !important;
+}
+
+.ledger-merchant-help {
+  margin: 0 0 8px !important;
+  color: var(--tl-secondary);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.ledger-merchant-field input {
+  width: 100%;
+  min-width: 0;
+  padding: 5px 0;
+  color: var(--tl-ink);
+  background: transparent !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--tl-tick) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  font: inherit;
+  font-size: 13px;
+}
+
+.ledger-merchant-field input:focus {
+  border-bottom-color: var(--tl-ink) !important;
+  outline: none;
+}
+
+.ledger-merchant-hint {
+  margin: 6px 0 0 !important;
+  color: var(--tl-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.ledger-merchant-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  color: var(--tl-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.ledger-merchant-check input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: auto;
+  margin: 2px 0 0;
+}
+
 /* ===== combined.css ===== */
 /* 潮线原版面向桌面；在手机/矮窗口上让侧栏所有模块（含记账与设置）都能直接看见。 */
 @container compass (max-height: 760px) {
@@ -5782,4 +6063,29 @@ body.theme-dark .modal:has(.ledger-modal) {
   .compass-root #today .below [data-today-group="questions"] { grid-area: 4 / 1; }
   .compass-root #today .below [data-today-group="investments"] { grid-area: 5 / 1; }
   .compass-root #today .below [data-today-group="journal"] { grid-area: 6 / 1; }
+}
+
+/* 记账顶条：导入 / 记一笔 两个工具按钮放在同一组。 */
+.compass-root #ledger .tl-embedtools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.compass-root #ledger .tl-embedimport {
+  margin: 0 !important;
+  padding: 4px 10px !important;
+  color: var(--tl-ink) !important;
+  background: transparent !important;
+  border: 1px solid var(--tl-line) !important;
+  border-radius: 999px !important;
+  box-shadow: none !important;
+  font-family: var(--tl-sans);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.compass-root #ledger .tl-embedimport:hover {
+  border-color: var(--tl-ink) !important;
 }

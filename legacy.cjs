@@ -48,6 +48,7 @@ const DEFAULT_SETTINGS = {
   ],
   incomeCategories: ["工资", "奖金", "理财", "兼职", "退款", "其他"],
   accounts: ["现金", "微信", "支付宝", "银行卡", "信用卡"],
+  merchantRules: { expense: {}, income: {} },
 };
 
 const CATEGORY_ICONS = {
@@ -343,6 +344,538 @@ function formatCoords(lat, lon) {
   const longitude = Number(lon);
   return `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`;
 }
+
+function normalizeMerchantName(value) {
+  return String(value == null ? "" : value).trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function normalizeMerchantRules(value) {
+  const out = { expense: {}, income: {} };
+  if (!value || typeof value !== "object") return out;
+  for (const type of ["expense", "income"]) {
+    const source = value[type];
+    if (!source || typeof source !== "object") continue;
+    for (const [merchant, category] of Object.entries(source)) {
+      const key = normalizeMerchantName(merchant);
+      const label = String(category == null ? "" : category).trim();
+      if (key && label) out[type][key] = label;
+    }
+  }
+  return out;
+}
+
+function transactionMerchant(tx) {
+  const note = String(tx && tx.note != null ? tx.note : "").trim();
+  if (!note) return "";
+  const parts = note.split(" · ");
+  return parts[0] ? parts[0].trim() : "";
+}
+
+function merchantRuleFor(settings, type, merchant) {
+  if (!settings || !settings.merchantRules) return "";
+  const map = settings.merchantRules[type] || {};
+  return map[normalizeMerchantName(merchant)] || "";
+}
+
+/* ------------------------------------------------------------------ */
+/* 账单导入（微信支付 / 支付宝 CSV、XLSX、未加密 ZIP）                 */
+/* ------------------------------------------------------------------ */
+
+let _billXlsx = null;
+let _billFflate = null;
+let _billAliasCache = null;
+
+function billXlsx() {
+  if (_billXlsx === null) {
+    try { _billXlsx = require("xlsx/dist/xlsx.core.min.js"); }
+    catch (error) { _billXlsx = null; }
+  }
+  return _billXlsx;
+}
+
+function billFflate() {
+  if (_billFflate === null) {
+    try { _billFflate = require("fflate/browser"); }
+    catch (error) { _billFflate = null; }
+  }
+  return _billFflate;
+}
+
+function billText(value) {
+  return String(value == null ? "" : value).replace(/\uFEFF/g, "").trim();
+}
+
+function decodeBillBytes(bytes) {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (data.length >= 3 && data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf) {
+    return new TextDecoder("utf-8").decode(data.subarray(3));
+  }
+  if (data.length >= 2 && data[0] === 0xff && data[1] === 0xfe) {
+    return new TextDecoder("utf-16le").decode(data.subarray(2));
+  }
+  if (data.length >= 2 && data[0] === 0xfe && data[1] === 0xff) {
+    return new TextDecoder("utf-16be").decode(data.subarray(2));
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(data);
+  } catch (error) {
+    /* 支付宝账单常见 GBK / GB18030 */
+  }
+  try {
+    return new TextDecoder("gb18030").decode(data);
+  } catch (error) {
+    try { return new TextDecoder("gbk").decode(data); }
+    catch (error2) { return new TextDecoder("utf-8").decode(data); }
+  }
+}
+
+function isZipBytes(bytes) {
+  return bytes && bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 3 || bytes[2] === 5 || bytes[2] === 7);
+}
+
+function isOleBytes(bytes) {
+  return bytes && bytes.length >= 8 && bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0;
+}
+
+function normalizeBillHeaderKey(value) {
+  return billText(value)
+    .replace(/\s+/g, "")
+    .replace(/（/g, "(")
+    .replace(/）/g, ")")
+    .replace(/：/g, ":")
+    .replace(/[:]+$/g, "")
+    .toLowerCase();
+}
+
+const BILL_HEADER_GROUPS = {
+  time: ["交易时间", "交易创建时间", "付款时间", "创建时间", "交易发生时间", "交易日期", "日期", "datetime", "date", "time"],
+  direction: ["收/支", "收支", "收支类型", "资金流向", "资金方向", "收付方向", "借贷标志", "交易方向", "in/out", "direction"],
+  amount: ["金额(元)", "金额", "交易金额", "订单金额", "金额(人民币)", "金额(rmb)", "金额(¥)", "amount", "amount(cny)", "amount(rmb)"],
+  counterparty: ["交易对方", "对方", "商家", "商户", "交易对象", "收款方", "付款方", "交易场所", "商户名称", "商家名称", "counterparty", "merchant"],
+  goods: ["商品", "商品说明", "商品名称", "交易说明", "交易内容", "商品信息", "摘要", "说明", "description", "memo"],
+  payment: ["支付方式", "收/付款方式", "付款方式", "收付款方式", "资金来源", "交易方式", "收付款渠道", "payment"],
+  status: ["当前状态", "交易状态", "状态", "status"],
+  order: ["交易单号", "交易号", "交易订单号", "订单号", "支付订单号", "transactionid", "transactionno", "orderid"],
+  merchantOrder: ["商户单号", "商家订单号", "商户订单号", "merchantorderid"],
+  type: ["交易类型", "类型", "交易分类", "分类", "type"],
+  remark: ["备注", "remark", "note"],
+};
+
+function billHeaderAliases() {
+  if (_billAliasCache) return _billAliasCache;
+  const out = {};
+  for (const [field, aliases] of Object.entries(BILL_HEADER_GROUPS)) {
+    out[field] = new Set(aliases.map(normalizeBillHeaderKey));
+  }
+  _billAliasCache = out;
+  return out;
+}
+
+function mapBillHeader(row) {
+  const aliases = billHeaderAliases();
+  const map = {};
+  for (let index = 0; index < row.length; index += 1) {
+    const key = normalizeBillHeaderKey(row[index]);
+    if (!key) continue;
+    for (const [field, set] of Object.entries(aliases)) {
+      if (map[field] === undefined && set.has(key)) { map[field] = index; break; }
+    }
+  }
+  return map;
+}
+
+function findBillHeader(rows) {
+  let best = null;
+  const limit = Math.min(rows.length, 160);
+  for (let index = 0; index < limit; index += 1) {
+    const map = mapBillHeader(rows[index]);
+    if (map.time === undefined || map.amount === undefined) continue;
+    let score = Object.keys(map).length;
+    if (map.direction !== undefined) score += 2;
+    if (map.counterparty !== undefined) score += 1;
+    if (map.goods !== undefined) score += 1;
+    if (!best || score > best.score) best = { index, map, score };
+  }
+  return best;
+}
+
+function detectBillSource(text, fileName) {
+  const sample = `${fileName || ""}\n${String(text == null ? "" : text).slice(0, 6000)}`;
+  const wx = (sample.match(/微信|wechat|weixin/gi) || []).length;
+  const ali = (sample.match(/支付宝|alipay|蚂蚁/gi) || []).length;
+  if (wx > ali) return "wechat";
+  if (ali > wx) return "alipay";
+  return "unknown";
+}
+
+function billSourceLabel(source) {
+  return source === "wechat" ? "微信支付" : source === "alipay" ? "支付宝" : "未知来源";
+}
+
+function normalizeBillDirection(value, typeText, amount) {
+  const text = billText(value).replace(/\s+/g, "");
+  if (/不计收支|不计入|中性/.test(text)) return null;
+  if (/收入|收款|资金流入|入账|贷/.test(text)) return "income";
+  if (/支出|付款|资金流出|出账|借/.test(text)) return "expense";
+  const type = billText(typeText);
+  if (amount < 0) return "expense";
+  if (/收入|退款|收款/.test(type)) return "income";
+  if (/支出|付款/.test(type)) return "expense";
+  return null;
+}
+
+function padBillTime(hours, minutes) {
+  const h = Number(hours);
+  const m = Number(minutes);
+  if (!Number.isFinite(h) || !Number.isFinite(m) || h < 0 || h > 23 || m < 0 || m > 59) return "";
+  return `${pad2(h)}:${pad2(m)}`;
+}
+
+function parseBillDateTime(value) {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    return { date: dateToStr(value), time: `${pad2(value.getHours())}:${pad2(value.getMinutes())}` };
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    if (value >= 20000 && value <= 80000) {
+      const ms = Math.round((value - 25569) * 86400000);
+      const d = new Date(ms);
+      return { date: `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`, time: `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}` };
+    }
+    return null;
+  }
+  const text = billText(value).replace(/^['"]|['"]$/g, "");
+  if (!text) return null;
+  if (/^\d{5}(\.\d+)?$/.test(text)) {
+    const serial = Number(text);
+    if (serial >= 20000 && serial <= 80000) {
+      const ms = Math.round((serial - 25569) * 86400000);
+      const d = new Date(ms);
+      return { date: `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`, time: `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}` };
+    }
+  }
+  let match = /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/.exec(text);
+  if (!match) match = /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/.exec(text);
+  if (!match) return null;
+  let year;
+  let month;
+  let day;
+  if (/^\d{4}/.test(match[1])) { year = Number(match[1]); month = Number(match[2]); day = Number(match[3]); }
+  else { month = Number(match[1]); day = Number(match[2]); year = Number(match[3]); }
+  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) return null;
+  const check = new Date(year, month - 1, day);
+  if (check.getFullYear() !== year || check.getMonth() !== month - 1 || check.getDate() !== day) return null;
+  const time = match[4] == null ? "" : padBillTime(match[4], match[5]);
+  if (match[4] != null && !time) return null;
+  return { date: `${year}-${pad2(month)}-${pad2(day)}`, time };
+}
+
+function parseBillCsvRows(text, delimiter) {
+  const rows = [];
+  let row = [];
+  let field = "";
+  let quoted = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index];
+    if (quoted) {
+      if (ch === '"') {
+        if (text[index + 1] === '"') { field += '"'; index += 1; }
+        else quoted = false;
+      } else field += ch;
+      continue;
+    }
+    if (ch === '"') quoted = true;
+    else if (ch === delimiter) { row.push(field); field = ""; }
+    else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[index + 1] === "\n") index += 1;
+      row.push(field);
+      if (row.some((cell) => cell.trim() !== "")) rows.push(row);
+      row = [];
+      field = "";
+    } else field += ch;
+  }
+  if (field !== "" || row.length) {
+    row.push(field);
+    if (row.some((cell) => cell.trim() !== "")) rows.push(row);
+  }
+  return rows;
+}
+
+function detectBillDelimiter(text) {
+  const lines = text.split(/\r?\n/).slice(0, 120).filter((line) => line.trim());
+  let best = ",";
+  let bestScore = -1;
+  for (const delimiter of [",", "\t", ";"]) {
+    let score = 0;
+    for (const line of lines) {
+      const row = parseBillCsvRows(line, delimiter)[0] || [];
+      score += Object.keys(mapBillHeader(row)).length;
+    }
+    if (score > bestScore) { bestScore = score; best = delimiter; }
+  }
+  return best;
+}
+
+function billCategory(type, haystack, settings) {
+  const text = String(haystack == null ? "" : haystack).toLowerCase();
+  const list = categoriesFor(settings || DEFAULT_SETTINGS, type);
+  const hints = type === "income"
+    ? [
+        ["退款", ["退款", "退回", "退费", "返还"]],
+        ["工资", ["工资", "薪资", "代发工资", "薪酬"]],
+        ["奖金", ["奖金", "绩效", "年终", "提成"]],
+        ["理财", ["理财", "基金", "收益", "利息", "分红", "余额宝"]],
+        ["兼职", ["兼职", "稿费", "劳务", "外快"]],
+        ["人情", ["红包", "礼金", "转账", "收款"]],
+      ]
+    : [
+        ["医疗", ["医院", "药房", "药店", "挂号", "诊所", "体检", "医保", "买药"]],
+        ["餐饮", ["餐饮", "餐厅", "饭店", "外卖", "美团", "饿了么", "麦当劳", "肯德基", "星巴克", "咖啡", "奶茶", "食堂", "火锅", "烧烤", "小吃", "面馆", "午饭", "早餐", "晚餐"]],
+        ["交通", ["交通", "打车", "滴滴", "地铁", "公交", "高德", "顺风车", "加油", "停车", "高速", "火车票", "铁路", "机票", "航空", "哈啰", "青桔"]],
+        ["通讯", ["话费", "流量", "宽带", "中国移动", "中国联通", "中国电信", "通信"]],
+        ["水电", ["水费", "电费", "燃气", "天然气", "水电", "供暖"]],
+        ["居住", ["房租", "租房", "物业", "居住", "住房", "自如", "链家", "贝壳"]],
+        ["学习", ["学费", "课程", "教育", "培训", "书店", "书籍", "得到", "考试", "文具"]],
+        ["娱乐", ["电影", "游戏", "会员", "视频", "音乐", "ktv", "网吧", "爱奇艺", "腾讯视频", "网易云", "steam", "演出", "门票", "景区"]],
+        ["购物", ["淘宝", "天猫", "京东", "拼多多", "超市", "便利店", "沃尔玛", "永辉", "盒马", "美团优选", "商场", "服饰", "数码", "日用百货", "百货"]],
+        ["人情", ["红包", "转账", "礼金", "礼物", "份子", "人情", "礼品"]],
+      ];
+  for (const [category, words] of hints) {
+    if (!list.includes(category)) continue;
+    if (words.some((word) => text.includes(word))) return category;
+  }
+  if (list.includes("其他")) return "其他";
+  return list[0] || "其他";
+}
+
+function billAccount(source, payment, settings) {
+  const accounts = (settings && Array.isArray(settings.accounts) && settings.accounts.length ? settings.accounts : DEFAULT_SETTINGS.accounts).map((item) => String(item));
+  const sourceName = source === "wechat" ? "微信" : source === "alipay" ? "支付宝" : "";
+  if (sourceName && accounts.includes(sourceName)) return sourceName;
+  const text = billText(payment);
+  let guessed = "";
+  if (/支付宝|花呗|余额宝|芝麻/.test(text)) guessed = "支付宝";
+  else if (/微信|零钱/.test(text)) guessed = "微信";
+  else if (/信用卡|花呗|白条/.test(text)) guessed = "信用卡";
+  else if (/银行|储蓄卡|借记卡/.test(text)) guessed = "银行卡";
+  else if (text) { const exact = accounts.find((item) => item.toLowerCase() === text.toLowerCase()); if (exact) guessed = exact; }
+  if (guessed && accounts.includes(guessed)) return guessed;
+  if (sourceName) { const partial = accounts.find((item) => item.includes(sourceName) || sourceName.includes(item)); if (partial) return partial; }
+  if (text) { const partial = accounts.find((item) => item && (text.toLowerCase().includes(item.toLowerCase()) || item.toLowerCase().includes(text.toLowerCase()))); if (partial) return partial; }
+  return accounts[0] || sourceName || "现金";
+}
+
+function billNote(counterparty, goods, typeText, payment, status, account) {
+  const parts = [];
+  const seen = new Set();
+  const add = (value) => {
+    const text = billText(value);
+    if (!text || seen.has(text)) return;
+    seen.add(text);
+    parts.push(text);
+  };
+  add(counterparty);
+  add(goods);
+  const type = billText(typeText);
+  if (!parts.length) add(type);
+  else if (type && !/商户消费|即时到账交易|交易付款|消费|其它|其他/.test(type) && !parts.some((part) => part.includes(type))) add(type);
+  const paid = billText(payment);
+  if (paid && /银行|信用卡|花呗|白条|储蓄卡|借记卡/.test(paid) && paid !== account && !parts.some((part) => part.includes(paid))) add(paid);
+  const st = billText(status);
+  if (st && !/支付成功|交易成功|交易完成|已收款|收款成功|已存入零钱|资金到账/.test(st)) add(st);
+  return parts.join(" · ").slice(0, 220);
+}
+
+function billHash(text) {
+  let hash = 2166136261;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function parseBillTable(rows, options) {
+  const opts = options || {};
+  const header = findBillHeader(rows);
+  if (!header) return null;
+  const prefixText = rows.slice(0, header.index).map((row) => row.join(" ")).join("\n");
+  const source = opts.sourceHint && opts.sourceHint !== "unknown" ? opts.sourceHint : detectBillSource(prefixText, opts.fileName);
+  const settings = opts.settings || DEFAULT_SETTINGS;
+  const usedIds = opts.usedIds || new Set();
+  const usedOrders = opts.usedOrders || new Set();
+  const map = header.map;
+  const cell = (row, field) => (map[field] === undefined ? "" : row[map[field]]);
+  const stats = { rows: 0, valid: 0, neutral: 0, refund: 0, closed: 0, invalid: 0, duplicate: 0 };
+  const transactions = [];
+  const sourcePrefix = source === "wechat" ? "wx" : source === "alipay" ? "ali" : "bill";
+
+  for (let index = header.index + 1; index < rows.length; index += 1) {
+    const row = rows[index];
+    if (!row || !row.length) continue;
+    const joined = row.map((value) => billText(value)).join("");
+    if (!joined) continue;
+    stats.rows += 1;
+    const parsedTime = parseBillDateTime(cell(row, "time"));
+    const amount = parseAmount(cell(row, "amount"));
+    if (!parsedTime || !Number.isFinite(amount) || amount === 0) {
+      if (/合计|总计|共\d+笔|收入[:：]|支出[:：]|退款[:：]/.test(joined)) continue;
+      stats.invalid += 1;
+      continue;
+    }
+    const typeText = billText(cell(row, "type"));
+    const status = billText(cell(row, "status"));
+    let direction = normalizeBillDirection(cell(row, "direction"), typeText, amount);
+    const isRefund = !direction && (/退款/.test(status) || /退款/.test(typeText));
+    if (!direction) {
+      if (isRefund) {
+        stats.refund += 1;
+        if (opts.includeRefunds) direction = "income";
+        else { stats.neutral += 1; continue; }
+      } else {
+        stats.neutral += 1;
+        continue;
+      }
+    }
+    if (/交易关闭|已关闭|关闭|支付失败|交易失败|失败|撤销|已撤销|取消|等待付款|未支付/.test(status)) { stats.closed += 1; continue; }
+    const counterparty = billText(cell(row, "counterparty"));
+    const goods = billText(cell(row, "goods"));
+    const payment = billText(cell(row, "payment"));
+    const order = billText(cell(row, "order"));
+    const remark = billText(cell(row, "remark"));
+    const account = billAccount(source, payment, settings);
+    const note = billNote(counterparty, goods, typeText, payment, status, account) || remark || typeText || "账单导入";
+    const merchant = counterparty || goods || typeText;
+    const incomeRefund = isRefund && direction === "income" && categoriesFor(settings, "income").includes("退款");
+    const ruleCategory = merchantRuleFor(settings, direction, merchant);
+    const category = incomeRefund
+      ? "退款"
+      : ruleCategory && categoriesFor(settings, direction).includes(ruleCategory)
+        ? ruleCategory
+        : billCategory(direction, [counterparty, goods, typeText, remark, payment, status].join(" "), settings);
+    const transaction = normalizeTransaction({
+      id: "",
+      type: direction,
+      amount: Math.abs(amount),
+      category,
+      account,
+      note,
+      date: parsedTime.date,
+      time: parsedTime.time,
+      location: "",
+      lat: null,
+      lon: null,
+      images: [],
+      createdAt: Date.now() + index,
+    });
+    if (!transaction) { stats.invalid += 1; continue; }
+    const cleanOrder = order.replace(/[^0-9A-Za-z_-]/g, "");
+    let id = "";
+    if (cleanOrder) {
+      const orderKey = `${sourcePrefix}:${cleanOrder}`;
+      if (usedOrders.has(orderKey)) { stats.duplicate += 1; continue; }
+      usedOrders.add(orderKey);
+      id = `${sourcePrefix}_${cleanOrder}`;
+    } else {
+      const fingerprint = [sourcePrefix, parsedTime.date, parsedTime.time, transaction.amount, direction, counterparty, goods, typeText].join("|");
+      const base = `${sourcePrefix}_${billHash(fingerprint)}`;
+      let suffix = 1;
+      id = base;
+      while (usedIds.has(id)) { suffix += 1; id = `${base}_${suffix}`; }
+      usedIds.add(id);
+    }
+    if (usedIds.has(id)) { stats.duplicate += 1; continue; }
+    usedIds.add(id);
+    transaction.id = id;
+    transactions.push(transaction);
+    stats.valid += 1;
+  }
+  return { source, format: opts.format || "CSV", transactions, stats, headerRow: header.index };
+}
+
+function mergeBillResults(results, fileName) {
+  const out = { source: "unknown", format: "", transactions: [], stats: { rows: 0, valid: 0, neutral: 0, refund: 0, closed: 0, invalid: 0, duplicate: 0 }, fileName: fileName || "", files: [] };
+  for (const result of results) {
+    if (!result) continue;
+    if (out.source === "unknown" && result.source && result.source !== "unknown") out.source = result.source;
+    out.transactions.push(...result.transactions);
+    for (const key of Object.keys(out.stats)) out.stats[key] += result.stats?.[key] || 0;
+    out.files.push(result.fileName || result.format);
+  }
+  out.format = Array.from(new Set(results.map((item) => item && item.format).filter(Boolean))).join("+") || "";
+  return out;
+}
+
+async function parseBillBuffer(input, fileName, settings, options) {
+  const opts = options || {};
+  const name = billText(fileName);
+  const lower = name.toLowerCase();
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const fileFormat = /\.zip$/i.test(lower) ? "ZIP" : /\.(xlsx|xls)$/i.test(lower) || isZipBytes(bytes) || isOleBytes(bytes) ? "XLSX" : "CSV";
+  const settingsValue = settings || DEFAULT_SETTINGS;
+  const shared = { usedIds: new Set(), usedOrders: new Set(), sourceHint: detectBillSource("", name) };
+
+  if (fileFormat === "ZIP") {
+    const fflate = billFflate();
+    if (!fflate) throw new Error("缺少 ZIP 解析组件，无法导入压缩包");
+    let files;
+    try { files = fflate.unzipSync(bytes); }
+    catch (error) { throw new Error("无法解压这个压缩包。如果它是微信/支付宝的加密账单包，请先用密码解压，再导入里面的 CSV / XLSX 文件"); }
+    const results = [];
+    for (const entry of Object.keys(files)) {
+      if (/(^|\/)(__MACOSX|\._)/.test(entry)) continue;
+      if (!/\.(csv|xlsx|xls|txt)$/i.test(entry)) continue;
+      try {
+        const result = await parseBillBuffer(files[entry], entry.split("/").pop(), settingsValue, { ...opts, usedIds: shared.usedIds, usedOrders: shared.usedOrders, sourceHint: detectBillSource("", entry) });
+        if (result) results.push(result);
+      } catch (error) {
+        console.warn("[ledger-book] 压缩包内账单读取失败", entry, error);
+      }
+    }
+    if (!results.length) throw new Error("压缩包里没有找到可读取的 CSV / XLSX 账单文件");
+    const merged = mergeBillResults(results, name);
+    merged.format = "ZIP";
+    return merged;
+  }
+
+  if (fileFormat === "XLSX") {
+    const xlsx = billXlsx();
+    if (!xlsx) throw new Error("缺少 XLSX 解析组件，无法读取 .xlsx / .xls 账单");
+    let workbook;
+    try { workbook = xlsx.read(bytes, { type: "array", cellDates: true }); }
+    catch (error) { throw new Error("无法读取这个表格文件；请确认文件没有加密损坏，或直接导出 CSV 再导入"); }
+    const results = [];
+    for (const sheetName of workbook.SheetNames || []) {
+      const sheet = workbook.Sheets[sheetName];
+      if (!sheet) continue;
+      let rows;
+      try { rows = xlsx.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: "", blankrows: false }); }
+      catch (error) { continue; }
+      const sample = `${sheetName}\n${rows.slice(0, 12).map((row) => row.join(" ")).join("\n")}`;
+      const sheetSource = detectBillSource(sample, name);
+      const result = parseBillTable(rows, { format: "XLSX", sourceHint: sheetSource, fileName: name, settings: settingsValue, usedIds: shared.usedIds, usedOrders: shared.usedOrders, includeRefunds: Boolean(opts.includeRefunds) });
+      if (result) { result.fileName = sheetName; results.push(result); }
+    }
+    if (!results.length) throw new Error("没有在这个表格里识别到微信支付或支付宝账单表头");
+    return mergeBillResults(results, name);
+  }
+
+  const text = decodeBillBytes(bytes);
+  const delimiter = detectBillDelimiter(text);
+  const rows = parseBillCsvRows(text, delimiter);
+  const result = parseBillTable(rows, {
+    format: "CSV",
+    sourceHint: detectBillSource(text.slice(0, 3000), name),
+    fileName: name,
+    settings: settingsValue,
+    usedIds: shared.usedIds,
+    usedOrders: shared.usedOrders,
+    includeRefunds: Boolean(opts.includeRefunds),
+  });
+  if (!result) throw new Error("没有识别到微信支付或支付宝账单表头");
+  result.fileName = name;
+  return result;
+}
+
 
 function formatGeocodeName(data) {
   if (!data || typeof data !== "object") return "";
@@ -1403,6 +1936,63 @@ class LedgerStore {
     return tx;
   }
 
+  async addMany(inputs) {
+    this.assertWritable();
+    const list = Array.isArray(inputs) ? inputs : [];
+    const existing = new Set(this.transactions.map((item) => item.id));
+    const added = [];
+    const duplicates = [];
+    const invalid = [];
+    for (const input of list) {
+      const tx = normalizeTransaction(input);
+      if (!tx) {
+        invalid.push(input);
+        continue;
+      }
+      if (existing.has(tx.id)) {
+        duplicates.push(input);
+        continue;
+      }
+      existing.add(tx.id);
+      added.push(tx);
+    }
+    if (!added.length) return { added, duplicates, invalid };
+    this.transactions.push(...added);
+    try {
+      await this.save();
+    } catch (error) {
+      const ids = new Set(added.map((item) => item.id));
+      this.transactions = this.transactions.filter((item) => !ids.has(item.id));
+      throw error;
+    }
+    this.plugin.scheduleRefresh();
+    return { added, duplicates, invalid };
+  }
+
+  async updateMerchantCategory(type, merchant, category) {
+    this.assertWritable();
+    const key = normalizeMerchantName(merchant);
+    const label = String(category == null ? "" : category).trim();
+    if (!key || !label) return 0;
+    const changed = [];
+    for (const tx of this.transactions) {
+      if (tx.type !== type) continue;
+      if (normalizeMerchantName(transactionMerchant(tx)) !== key) continue;
+      if (tx.category === label) continue;
+      changed.push({ tx, previous: tx.category });
+      tx.category = label;
+    }
+    if (!changed.length) return 0;
+    try {
+      await this.save();
+    } catch (error) {
+      for (const item of changed) item.tx.category = item.previous;
+      throw error;
+    }
+    this.plugin.scheduleRefresh();
+    return changed.length;
+  }
+
   async update(id, patch) {
     this.assertWritable();
     const index = this.transactions.findIndex((item) => item.id === id);
@@ -1660,6 +2250,20 @@ class EntryForm {
     });
     this.attachments.render(imagesField);
 
+    if (this.initial) {
+      const merchant = transactionMerchant(this.initial);
+      if (merchant) {
+        const ruleRow = form.createDiv({ cls: "ledger-merchant-rule-row" });
+        ruleRow.createSpan({ cls: "ledger-merchant-rule-label", text: `商户：${merchant}` });
+        const ruleButton = ruleRow.createEl("button", {
+          cls: "ledger-merchant-rule-button",
+          text: "记住这个商户",
+          attr: { type: "button", title: "以后这家的记录自动用这个分类，并同步已有记录" },
+        });
+        ruleButton.addEventListener("click", () => this.openMerchantRule());
+      }
+    }
+
     const actions = form.createDiv({ cls: "ledger-form-actions" });
     this.submitEl = actions.createEl("button", {
       cls: "ledger-submit mod-cta",
@@ -1720,6 +2324,24 @@ class EntryForm {
     this.type = next;
     this.updateTypeUi();
     this.populateCategoryOptions(undefined, false);
+  }
+
+  openMerchantRule() {
+    const merchant = transactionMerchant(this.initial);
+    if (!merchant) {
+      new Notice("这条记录还没有商户名");
+      return;
+    }
+    new MerchantRuleModal(this.plugin.app, this.plugin, {
+      type: this.type,
+      merchant,
+      defaultCategory: this.categoryEl ? this.categoryEl.value : "",
+      onApplied: (category) => {
+        if (!this.categoryEl) return;
+        this.populateCategoryOptions(category, true);
+        this.categoryEl.value = category;
+      },
+    }).open();
   }
 
   populateCategoryOptions(preferred, keepMissing) {
@@ -2014,6 +2636,120 @@ class ImagePreviewModal extends Modal {
   }
 }
 
+class MerchantRuleModal extends Modal {
+  constructor(app, plugin, opts) {
+    super(app);
+    this.plugin = plugin;
+    this.opts = opts || {};
+    this.type = this.opts.type === "income" ? "income" : "expense";
+    this.merchant = String(this.opts.merchant == null ? "" : this.opts.merchant).trim();
+    this.defaultCategory = String(this.opts.defaultCategory == null ? "" : this.opts.defaultCategory).trim();
+    this.onApplied = typeof this.opts.onApplied === "function" ? this.opts.onApplied : null;
+    this.inputEl = null;
+    this.updateEl = null;
+    this.submitEl = null;
+    this.saving = false;
+  }
+
+  countRecords() {
+    const key = normalizeMerchantName(this.merchant);
+    if (!key) return 0;
+    return this.plugin.store.transactions.filter((tx) => (
+      tx.type === this.type && normalizeMerchantName(transactionMerchant(tx)) === key
+    )).length;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    const typeLabel = this.type === "income" ? "收入" : "支出";
+    const count = this.countRecords();
+    contentEl.empty();
+    contentEl.addClass("ledger-modal");
+    contentEl.addClass("ledger-merchant-rule-modal");
+    contentEl.createEl("h2", { text: "记住这个商户" });
+    contentEl.createEl("p", {
+      cls: "ledger-merchant-help",
+      text: `以后「${this.merchant}」的${typeLabel}记录会自动归到这个分类；需要的话也可以把已有的 ${count} 笔一起改过来。`,
+    });
+    const field = contentEl.createDiv({ cls: "ledger-field ledger-field-wide ledger-merchant-field" });
+    field.createSpan({ cls: "ledger-field-label", text: "分类" });
+    const listId = `ledger-merchant-categories-${Date.now()}`;
+    const list = categoriesFor(this.plugin.settings, this.type);
+    const dataList = contentEl.createEl("datalist", { attr: { id: listId } });
+    for (const name of list) dataList.createEl("option", { value: name });
+    this.inputEl = field.createEl("input", {
+      cls: "ledger-merchant-category",
+      attr: { type: "text", placeholder: "例如：食堂", list: listId, autocomplete: "off", "aria-label": "商户分类" },
+    });
+    this.inputEl.value = this.defaultCategory || list[0] || "其他";
+    contentEl.createEl("p", {
+      cls: "ledger-merchant-hint",
+      text: "如果分类里还没有“食堂”，可以直接输入，保存时会自动加到分类列表。",
+    });
+    const check = contentEl.createEl("label", { cls: "ledger-merchant-check" });
+    this.updateEl = check.createEl("input", { attr: { type: "checkbox" } });
+    this.updateEl.checked = count > 0;
+    this.updateEl.disabled = count === 0;
+    check.createSpan({ text: `同时更新这个商户已有的 ${count} 笔${typeLabel}记录` });
+    const actions = contentEl.createDiv({ cls: "ledger-import-actions" });
+    const cancel = actions.createEl("button", {
+      cls: "ledger-import-cancel",
+      text: "取消",
+      attr: { type: "button" },
+    });
+    cancel.addEventListener("click", () => this.close());
+    this.submitEl = actions.createEl("button", {
+      cls: "ledger-import-confirm mod-cta",
+      text: "记住",
+      attr: { type: "button" },
+    });
+    this.submitEl.addEventListener("click", () => void this.saveRule());
+  }
+
+  async saveRule() {
+    if (this.saving) return;
+    const category = String(this.inputEl && this.inputEl.value || "").trim().slice(0, 30);
+    if (!category) {
+      new Notice("请填写分类");
+      if (this.inputEl) this.inputEl.focus();
+      return;
+    }
+    this.saving = true;
+    if (this.submitEl) this.submitEl.disabled = true;
+    try {
+      const settings = this.plugin.settings;
+      const listKey = this.type === "income" ? "incomeCategories" : "expenseCategories";
+      if (!Array.isArray(settings[listKey]) || !settings[listKey].length) {
+        settings[listKey] = categoriesFor(settings, this.type);
+      }
+      if (!settings[listKey].includes(category)) settings[listKey].push(category);
+      settings.merchantRules = normalizeMerchantRules(settings.merchantRules);
+      settings.merchantRules[this.type][normalizeMerchantName(this.merchant)] = category;
+      await this.plugin.saveSettings();
+      let changed = 0;
+      if (this.updateEl && this.updateEl.checked && !this.updateEl.disabled) {
+        changed = await this.plugin.store.updateMerchantCategory(this.type, this.merchant, category);
+      }
+      new Notice(changed > 0
+        ? `已记住：${this.merchant} → ${category}；同时更新了 ${changed} 笔已有记录`
+        : `已记住：${this.merchant} → ${category}`);
+      if (this.onApplied) this.onApplied(category, changed);
+      this.close();
+    } catch (error) {
+      console.error("[ledger-book] 保存商户分类失败", error);
+      new Notice(`保存失败：${errMsg(error)}`);
+      if (this.submitEl) this.submitEl.disabled = false;
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+
 class QuickAddModal extends Modal {
   constructor(app, plugin, type, defaultDate, onSaved) {
     super(app);
@@ -2219,6 +2955,196 @@ class TodoEditModal extends Modal {
 /* ------------------------------------------------------------------ */
 /* 侧边栏视图                                                          */
 /* ------------------------------------------------------------------ */
+
+class BillImportModal extends Modal {
+  constructor(app, plugin, onImported) {
+    super(app);
+    this.plugin = plugin;
+    this.onImported = typeof onImported === "function" ? onImported : null;
+    this.fileInput = null;
+    this.includeRefundsEl = null;
+    this.summaryEl = null;
+    this.previewEl = null;
+    this.importBtn = null;
+    this.parsed = null;
+    this.newRows = [];
+    this.loading = false;
+    this.importing = false;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("ledger-modal");
+    contentEl.addClass("ledger-import-modal");
+    contentEl.createEl("h2", { text: "导入微信 / 支付宝账单" });
+    contentEl.createEl("p", {
+      cls: "ledger-import-help",
+      text: "选择账单 CSV / XLSX；未加密的 ZIP 也可以直接导入。加密压缩包请先用密码解压，再选择里面的文件。",
+    });
+    const fileRow = contentEl.createDiv({ cls: "ledger-import-file" });
+    this.fileInput = fileRow.createEl("input", {
+      cls: "ledger-import-input",
+      attr: { type: "file", accept: ".csv,.xlsx,.xls,.zip,.txt", "aria-label": "选择微信或支付宝账单文件" },
+    });
+    this.fileInput.addEventListener("change", () => {
+      const files = this.fileInput && this.fileInput.files;
+      const file = files && files[0];
+      if (file) void this.handleFile(file);
+    });
+    const refundLabel = contentEl.createEl("label", { cls: "ledger-import-option" });
+    this.includeRefundsEl = refundLabel.createEl("input", {
+      cls: "ledger-import-checkbox",
+      attr: { type: "checkbox" },
+    });
+    this.includeRefundsEl.checked = false;
+    refundLabel.createSpan({ text: "把「退款成功」的不计收支记录作为退款收入导入（余额宝/理财等继续跳过）" });
+    this.includeRefundsEl.addEventListener("change", () => {
+      const files = this.fileInput && this.fileInput.files;
+      const file = files && files[0];
+      if (file) void this.handleFile(file);
+    });
+    this.summaryEl = contentEl.createDiv({ cls: "ledger-import-summary" });
+    this.summaryEl.setText("请选择文件。");
+    this.previewEl = contentEl.createDiv({ cls: "ledger-import-preview" });
+    const actions = contentEl.createDiv({ cls: "ledger-import-actions" });
+    const cancel = actions.createEl("button", {
+      cls: "ledger-import-cancel",
+      text: "取消",
+      attr: { type: "button" },
+    });
+    cancel.addEventListener("click", () => this.close());
+    this.importBtn = actions.createEl("button", {
+      cls: "ledger-import-confirm mod-cta",
+      text: "导入",
+      attr: { type: "button" },
+    });
+    this.importBtn.disabled = true;
+    this.importBtn.addEventListener("click", () => void this.importRows());
+  }
+
+  async handleFile(file) {
+    if (this.loading) return;
+    this.loading = true;
+    this.parsed = null;
+    this.newRows = [];
+    if (this.importBtn) this.importBtn.disabled = true;
+    if (this.previewEl) this.previewEl.empty();
+    if (this.summaryEl) {
+      this.summaryEl.empty();
+      this.summaryEl.createDiv({ cls: "ledger-import-summary-main", text: `正在读取 ${file.name}…` });
+    }
+    try {
+      const buffer = await file.arrayBuffer();
+      const parsed = await parseBillBuffer(buffer, file.name, this.plugin.settings, {
+        includeRefunds: Boolean(this.includeRefundsEl && this.includeRefundsEl.checked),
+      });
+      this.parsed = parsed;
+      const existing = new Set(this.plugin.store.transactions.map((item) => item.id));
+      this.newRows = parsed.transactions.filter((item) => !existing.has(item.id));
+      this.renderParsed(parsed);
+      if (this.importBtn) this.importBtn.disabled = this.newRows.length === 0;
+    } catch (error) {
+      console.error("[ledger-book] 账单读取失败", error);
+      if (this.summaryEl) {
+        this.summaryEl.empty();
+        this.summaryEl.createDiv({ cls: "ledger-import-summary-main", text: `读取失败：${errMsg(error)}` });
+      }
+    } finally {
+      this.loading = false;
+      if (this.importBtn && this.newRows.length === 0) this.importBtn.disabled = true;
+    }
+  }
+
+  renderParsed(parsed) {
+    if (!this.summaryEl) return;
+    const source = billSourceLabel(parsed.source);
+    const formatText = parsed.format || "账单";
+    const duplicateCount = parsed.transactions.length - this.newRows.length;
+    const refundCount = parsed.stats.refund || 0;
+    const includeRefunds = Boolean(this.includeRefundsEl && this.includeRefundsEl.checked);
+    const skipped = [];
+    if (parsed.stats.neutral) skipped.push(`${parsed.stats.neutral} 笔不计收支${refundCount && !includeRefunds ? `（其中 ${refundCount} 笔为退款）` : ""}`);
+    if (parsed.stats.closed) skipped.push(`${parsed.stats.closed} 笔关闭或失败`);
+    if (parsed.stats.invalid) skipped.push(`${parsed.stats.invalid} 笔无效`);
+    this.summaryEl.empty();
+    const main = this.summaryEl.createDiv({ cls: "ledger-import-summary-main" });
+    main.createEl("b", { text: source });
+    main.createSpan({ text: ` · ${formatText}；可导入 ` });
+    main.createEl("b", { text: String(this.newRows.length) });
+    main.createSpan({ text: " 笔" });
+    if (duplicateCount > 0) {
+      const extra = this.summaryEl.createDiv({ cls: "ledger-import-summary-sub", text: `${duplicateCount} 笔已经在账本里，会自动跳过` });
+      extra.setAttr("aria-live", "polite");
+    }
+    if (skipped.length) {
+      this.summaryEl.createDiv({ cls: "ledger-import-summary-sub", text: `另外跳过：${skipped.join("、")}` });
+    }
+    if (parsed.stats.duplicate) {
+      this.summaryEl.createDiv({ cls: "ledger-import-summary-sub", text: `文件内重复 ${parsed.stats.duplicate} 笔` });
+    }
+    if (refundCount) {
+      this.summaryEl.createDiv({
+        cls: "ledger-import-summary-sub",
+        text: includeRefunds ? `其中 ${refundCount} 笔退款将作为「退款」收入导入` : `其中 ${refundCount} 笔是退款，可勾选上方选项导入`,
+      });
+    }
+    this.summaryEl.createDiv({
+      cls: "ledger-import-hint",
+      text: this.newRows.length
+        ? "导入后点击任意一笔记录，可以修改分类 / 账户，并补充图片。"
+        : "这些记录都已经在账本里了。",
+    });
+    if (!this.previewEl) return;
+    this.previewEl.empty();
+    if (!this.newRows.length) return;
+    const shown = this.newRows.slice(0, 12);
+    this.previewEl.createDiv({
+      cls: "ledger-import-preview-head",
+      text: this.newRows.length > shown.length ? `导入预览（前 ${shown.length} 笔，共 ${this.newRows.length} 笔）` : `导入预览（${shown.length} 笔）`,
+    });
+    for (const tx of shown) {
+      const row = this.previewEl.createDiv({ cls: "ledger-import-row" });
+      const main = row.createDiv({ cls: "ledger-import-row-main" });
+      main.createSpan({ cls: "ledger-import-row-date", text: `${tx.date}${tx.time ? ` ${tx.time}` : ""}` });
+      main.createSpan({ cls: "ledger-import-row-title", text: tx.note || tx.category });
+      main.createSpan({
+        cls: "ledger-import-row-amount" + (tx.type === "income" ? " is-income" : ""),
+        text: `${tx.type === "income" ? "+" : "-"}${formatMoney(tx.amount, this.plugin.settings.currency)}`,
+      });
+      row.createDiv({ cls: "ledger-import-row-sub", text: `${tx.category} · ${tx.account}` });
+    }
+  }
+
+  async importRows() {
+    if (this.importing || !this.parsed || !this.newRows.length) return;
+    this.importing = true;
+    if (this.importBtn) this.importBtn.disabled = true;
+    try {
+      const result = await this.plugin.store.addMany(this.newRows);
+      const count = result.added.length;
+      const skipped = result.duplicates.length;
+      if (count > 0) {
+        new Notice(`已导入 ${count} 笔账单${skipped ? `，跳过 ${skipped} 笔已存在` : ""}。点击记录可以补充图片。`);
+      } else {
+        new Notice(skipped ? `没有新增记录（${skipped} 笔已存在）` : "没有可导入的账单");
+      }
+      if (this.onImported) this.onImported(result.added);
+      this.close();
+    } catch (error) {
+      console.error("[ledger-book] 账单导入失败", error);
+      new Notice(`导入失败：${errMsg(error)}`);
+      if (this.importBtn) this.importBtn.disabled = false;
+    } finally {
+      this.importing = false;
+    }
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
 
 class LedgerView extends ItemView {
   constructor(leaf, plugin) {
@@ -2460,7 +3386,14 @@ class LedgerView extends ItemView {
     this.pages.ledger = ledgerPage;
     const ledgerHead = ledgerPage.createDiv({ cls: "tl-page-head" });
     ledgerHead.createSpan({ cls: "tl-page-title", text: "本月航迹" });
-    this.countEl = ledgerHead.createSpan({ cls: "tl-count" });
+    const ledgerActions = ledgerHead.createDiv({ cls: "tl-page-actions" });
+    this.countEl = ledgerActions.createSpan({ cls: "tl-count" });
+    const importPageButton = ledgerActions.createEl("button", {
+      cls: "tl-import-page",
+      text: "导入账单",
+      attr: { type: "button", title: "导入微信支付 / 支付宝账单" },
+    });
+    importPageButton.addEventListener("click", () => this.openBillImport());
     const searchWrap = ledgerPage.createDiv({ cls: "ledger-search-wrap tl-search-wrap" });
     this.searchEl = searchWrap.createEl("input", {
       cls: "ledger-search tl-search",
@@ -2556,6 +3489,16 @@ class LedgerView extends ItemView {
 
     this.updateNav();
     this.updateCompass();
+  }
+
+  openBillImport() {
+    new BillImportModal(this.app, this.plugin, (added) => {
+      if (added && added.length) {
+        const latest = added.reduce((max, tx) => (tx.date > max ? tx.date : max), "");
+        if (latest) this.month = monthOf(latest);
+        this.refresh();
+      }
+    }).open();
   }
 
   openQuickAdd() {
@@ -3201,6 +4144,36 @@ class LedgerSettingTab extends PluginSettingTab {
         });
       });
 
+    containerEl.createEl("h3", { text: "商户分类记忆" });
+    containerEl.createEl("p", {
+      cls: "setting-item-description",
+      text: "在一条交易的编辑弹窗里点“记住这个商户”后会出现在这里；以后导入这个商户会自动使用对应分类。移除规则不会改回已有记录。",
+    });
+    const ruleGroups = this.plugin.settings.merchantRules || { expense: {}, income: {} };
+    const ruleEntries = [];
+    for (const type of ["expense", "income"]) {
+      for (const [merchant, category] of Object.entries(ruleGroups[type] || {})) {
+        ruleEntries.push({ type, merchant, category });
+      }
+    }
+    if (!ruleEntries.length) {
+      containerEl.createEl("p", { cls: "setting-item-description", text: "还没有商户分类记忆。" });
+    }
+    for (const entry of ruleEntries) {
+      new Setting(containerEl)
+        .setName(entry.merchant)
+        .setDesc(entry.type === "income" ? `收入 → ${entry.category}` : `支出 → ${entry.category}`)
+        .addButton((button) => {
+          button.setButtonText("移除").onClick(async () => {
+            const rules = normalizeMerchantRules(this.plugin.settings.merchantRules);
+            delete rules[entry.type][entry.merchant];
+            this.plugin.settings.merchantRules = rules;
+            await this.plugin.saveSettings();
+            this.display();
+          });
+        });
+    }
+
     new Setting(containerEl)
       .setName("状态栏")
       .setDesc("在状态栏显示本月支出与未买数量。")
@@ -3242,6 +4215,11 @@ class LedgerPlugin extends Plugin {
       id: "open-ledger",
       name: "打开潮线记账",
       callback: () => this.activateView("ledger"),
+    });
+    this.addCommand({
+      id: "import-bill",
+      name: "导入微信 / 支付宝账单",
+      callback: () => new BillImportModal(this.app, this).open(),
     });
     this.addCommand({
       id: "open-todo",
@@ -3351,6 +4329,7 @@ class LedgerPlugin extends Plugin {
     merged.expenseCategories = normalizeCategories(merged.expenseCategories, DEFAULT_SETTINGS.expenseCategories);
     merged.incomeCategories = normalizeCategories(merged.incomeCategories, DEFAULT_SETTINGS.incomeCategories);
     merged.accounts = normalizeCategories(merged.accounts, DEFAULT_SETTINGS.accounts);
+    merged.merchantRules = normalizeMerchantRules(merged.merchantRules);
     this.settings = merged;
   }
 
@@ -3365,6 +4344,7 @@ class LedgerPlugin extends Plugin {
     this.settings.expenseCategories = normalizeCategories(this.settings.expenseCategories, DEFAULT_SETTINGS.expenseCategories);
     this.settings.incomeCategories = normalizeCategories(this.settings.incomeCategories, DEFAULT_SETTINGS.incomeCategories);
     this.settings.accounts = normalizeCategories(this.settings.accounts, DEFAULT_SETTINGS.accounts);
+    this.settings.merchantRules = normalizeMerchantRules(this.settings.merchantRules);
     await this.saveData(this.settings);
     this.scheduleRefresh();
   }
@@ -3658,6 +4638,11 @@ LedgerPlugin.__internals = {
   normalizeCurrency,
   splitList,
   normalizeCategories,
+  normalizeMerchantName,
+  normalizeMerchantRules,
+  transactionMerchant,
+  merchantRuleFor,
+  MerchantRuleModal,
   categoriesFor,
   iconForCategory,
   generateId,
@@ -3667,6 +4652,14 @@ LedgerPlugin.__internals = {
   normalizeToBuyItem,
   parseTransactions,
   parseToBuy,
+  parseBillBuffer,
+  parseBillTable,
+  parseBillCsvRows,
+  parseBillDateTime,
+  normalizeBillDirection,
+  detectBillSource,
+  billCategory,
+  BillImportModal,
   mergeTransactions,
   mergeToBuy,
   sortTransactions,
